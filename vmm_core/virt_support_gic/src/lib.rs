@@ -62,7 +62,7 @@ mod gicd {
                 state: Mutex::new(DistributorState {
                     pending: vec![0; n],
                     active: vec![0; n],
-                    group: vec![0; n],
+                    group: vec![!0; n],
                     enable: vec![0; n],
                     cfg: vec![0; n * 2],
                     priority: vec![0; n * 8],
@@ -304,6 +304,7 @@ mod gicd {
                 }
                 GicdRegister::TYPER => GicdTyper::new()
                     .with_it_lines_number(31)
+                    .with_security_extn(true)
                     .with_id_bits(5)
                     .into(),
                 GicdRegister::IIDR => 0,
@@ -760,7 +761,8 @@ mod gicr {
                 last,
                 mutable: Mutex::new(SharedMutState {
                     active: 0,
-                    group: 0,
+                    // Without EL3 firmware, default non-secure interrupts to Group 1NS.
+                    group: !0,
                     enable: 0,
                     ppi_cfg: 0,
                     priority: [0; 8],
