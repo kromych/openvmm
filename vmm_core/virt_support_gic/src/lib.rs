@@ -143,14 +143,15 @@ mod gicd {
             }
             let mut state = self.state.lock();
             let state = &mut *state;
-            if let Some((i, (p, a))) = state
+            if let Some((i, ((p, a), e))) = state
                 .pending
                 .iter_mut()
                 .zip(&mut state.active)
+                .zip(&state.enable)
                 .enumerate()
-                .find(|(_, (p, a))| **p & !**a != 0)
+                .find(|(_, ((p, a), e))| **p & !**a & **e != 0)
             {
-                let v = 31 - (*p & !*a).leading_zeros();
+                let v = 31 - (*p & !*a & *e).leading_zeros();
                 *p &= !(1 << v);
                 *a |= 1 << v;
                 let intid = i as u32 * 32 + v;
@@ -802,7 +803,7 @@ mod gicr {
                 None
             } else {
                 let mut state = self.shared.mutable.lock();
-                let intid = (pending & !state.active).highest_one()?;
+                let intid = (pending & !state.active & state.enable & state.group).highest_one()?;
                 tracing::trace!(intid, "ack");
                 self.shared
                     .pending
@@ -838,6 +839,12 @@ mod gicr {
 
             distributor.set_pending(32, true);
             distributor.set_pending(63, true);
+            assert_eq!(distributor.ack(&mut gicr, true), 1023);
+
+            assert!(distributor.write(
+                u64::from(aarch64defs::gic::GicdRegister::ISENABLER.start) + 4,
+                &((1u32 << 0) | (1u32 << 31)).to_le_bytes(),
+            ));
             assert_eq!(distributor.ack(&mut gicr, true), 63);
             assert_eq!(distributor.ack(&mut gicr, true), 32);
             assert_eq!(distributor.ack(&mut gicr, true), 1023);
@@ -848,12 +855,17 @@ mod gicr {
 
         #[test]
         fn ack_selects_highest_pending_inactive_bit() {
-            let (mut gicr, _) = Redistributor::new(0, 0, true);
+            let (mut gicr, shared) = Redistributor::new(0, 0, true);
             assert_eq!(gicr.ack(true), None);
 
-            for intid in [0, 7, 31] {
+            for intid in [0, 7, 27, 31] {
                 gicr.raise(intid);
             }
+            assert_eq!(gicr.ack(true), None);
+
+            assert!(
+                shared.sgi_write32(GicrSgiRegister::ISENABLER0, (1 << 0) | (1 << 7) | (1 << 31),)
+            );
             assert_eq!(gicr.ack(true), Some(31));
             assert_eq!(gicr.ack(true), Some(7));
             assert_eq!(gicr.ack(true), Some(0));
