@@ -296,9 +296,8 @@ impl virt::Partition for HvfPartition {
 
     fn request_yield(&self, vp_index: VpIndex) {
         let vp = &self.inner.vps[vp_index.index() as usize];
-        if vp.needs_yield.request_yield() {
-            vp.cancel_run();
-        }
+        vp.needs_yield.request_yield();
+        vp.cancel_run();
     }
 }
 
@@ -580,6 +579,8 @@ impl HvfVpInner {
     fn wake(&self) {
         if let Some(waker) = &*self.waker.read() {
             waker.wake_by_ref();
+        } else {
+            self.cancel_run();
         }
     }
 }
@@ -1443,6 +1444,11 @@ impl<'p> Processor for HvfProcessor<'p> {
                         ExceptionClass::WFI => {
                             if trapped_wfx_is_wfi(exception.syndrome.iss()) {
                                 self.wfi = true;
+                            } else {
+                                // Trapped WFE indicates contended spin-wait; yield so
+                                // lock-holder or IPI-target VPs can run under oversubscription.
+                                self.inner.needs_yield.request_yield();
+                                std::thread::yield_now();
                             }
                             advance(&mut self.vcpu);
                         }

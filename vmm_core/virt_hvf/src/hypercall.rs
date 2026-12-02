@@ -7,6 +7,7 @@ use crate::HvfProcessor;
 use hv1_hypercall::Arm64RegisterState;
 use hv1_hypercall::GetVpRegisters;
 use hv1_hypercall::HvRepResult;
+use hv1_hypercall::NotifyLongSpinWait;
 use hv1_hypercall::PostMessage;
 use hv1_hypercall::SetVpRegisters;
 use hv1_hypercall::SignalEvent;
@@ -26,6 +27,7 @@ impl<'a, 'b> HvfHypercallHandler<'a, 'b> {
         [
             hv1_hypercall::HvGetVpRegisters,
             hv1_hypercall::HvSetVpRegisters,
+            hv1_hypercall::HvNotifyLongSpinWait,
             hv1_hypercall::HvPostMessage,
             hv1_hypercall::HvSignalEvent,
         ]
@@ -165,8 +167,14 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
                     )
                     .into()
                 }
-                HvArm64RegisterName::FeaturesInfo
-                | HvArm64RegisterName::ImplementationLimitsInfo
+                HvArm64RegisterName::FeaturesInfo => u128::from(
+                    hvdef::HvEnlightenmentInformation::new()
+                        .with_deprecate_auto_eoi(true)
+                        .with_use_relaxed_timing(true)
+                        .with_long_spin_wait_count(0x40),
+                )
+                .into(),
+                HvArm64RegisterName::ImplementationLimitsInfo
                 | HvArm64RegisterName::HardwareFeaturesInfo
                 | HvArm64RegisterName::CpuManagementFeaturesInfo
                 | HvArm64RegisterName::PasidFeaturesInfo
@@ -304,6 +312,14 @@ impl<'a> hv1_emulator::VtlProtectAccess for HvfNoVtlProtections<'a> {
     }
 
     fn unlock_overlay_page(&mut self, _gpn: u64) -> Result<(), HvError> {
+        Ok(())
+    }
+}
+
+impl NotifyLongSpinWait for HvfHypercallHandler<'_, '_> {
+    fn notify_long_spin_wait(&mut self, _spinwait_count: u64) -> hvdef::HvResult<()> {
+        self.vp.inner.needs_yield.request_yield();
+        std::thread::yield_now();
         Ok(())
     }
 }
