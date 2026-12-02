@@ -1176,6 +1176,8 @@ impl<'p> Processor for HvfProcessor<'p> {
                         let ref_duration = Duration::from_nanos_u128(u128::from(ref_diff) * 100);
                         let timeout = self.vmtime.now().wrapping_add(ref_duration);
                         self.vmtime.set_timeout_if_before(timeout);
+                    } else {
+                        self.vmtime.cancel_timeout();
                     }
 
                     if ready_sints != 0 {
@@ -1217,6 +1219,10 @@ impl<'p> Processor for HvfProcessor<'p> {
                             continue;
                         }
                         return Poll::Pending;
+                    }
+
+                    if next_ref_time.is_some() && self.vmtime.poll_timeout(cx).is_ready() {
+                        continue;
                     }
 
                     break Poll::Ready(Result::<_, VpHaltReason>::Ok(()));
