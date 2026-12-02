@@ -1445,10 +1445,11 @@ impl<'p> Processor for HvfProcessor<'p> {
                             if trapped_wfx_is_wfi(exception.syndrome.iss()) {
                                 self.wfi = true;
                             } else {
-                                // Trapped WFE indicates contended spin-wait; yield so
-                                // lock-holder or IPI-target VPs can run under oversubscription.
+                                // Trapped WFE indicates contended spin-wait; park briefly so
+                                // XNU takes this vCPU thread off TH_RUN and schedules preempted
+                                // lock-holder or IPI-target VPs onto physical cores.
                                 self.inner.needs_yield.request_yield();
-                                std::thread::yield_now();
+                                std::thread::sleep(Duration::from_micros(50));
                             }
                             advance(&mut self.vcpu);
                         }

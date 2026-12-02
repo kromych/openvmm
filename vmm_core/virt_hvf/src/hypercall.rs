@@ -11,10 +11,13 @@ use hv1_hypercall::NotifyLongSpinWait;
 use hv1_hypercall::PostMessage;
 use hv1_hypercall::SetVpRegisters;
 use hv1_hypercall::SignalEvent;
+use hv1_hypercall::SyncContext;
+use hv1_structs::ProcessorSet;
 use hvdef::HvArm64RegisterName;
 use hvdef::HvError;
 use hvdef::Vtl;
 use hvdef::hypercall::HvRegisterAssoc;
+use hvdef::hypercall::HvSyncContextFlags;
 use std::sync::atomic::Ordering;
 
 pub(crate) struct HvfHypercallHandler<'a, 'b> {
@@ -28,6 +31,7 @@ impl<'a, 'b> HvfHypercallHandler<'a, 'b> {
             hv1_hypercall::HvGetVpRegisters,
             hv1_hypercall::HvSetVpRegisters,
             hv1_hypercall::HvNotifyLongSpinWait,
+            hv1_hypercall::HvSyncContext,
             hv1_hypercall::HvPostMessage,
             hv1_hypercall::HvSignalEvent,
         ]
@@ -146,6 +150,7 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
                 HvArm64RegisterName::SyntheticException => {
                     self.vp.synthetic_exception_vector.into()
                 }
+                HvArm64RegisterName::InterfaceVersion => u32::from_le_bytes(*b"Hv#1").into(),
                 HvArm64RegisterName::HypervisorVersion => 0u128.into(),
                 HvArm64RegisterName::PrivilegesAndFeaturesInfo => {
                     let privs = hvdef::HvPartitionPrivilege::new()
@@ -171,7 +176,7 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
                     hvdef::HvEnlightenmentInformation::new()
                         .with_deprecate_auto_eoi(true)
                         .with_use_relaxed_timing(true)
-                        .with_long_spin_wait_count(0x40),
+                        .with_long_spin_wait_count(LONG_SPIN_WAIT_COUNT),
                 )
                 .into(),
                 HvArm64RegisterName::ImplementationLimitsInfo
@@ -316,10 +321,88 @@ impl<'a> hv1_emulator::VtlProtectAccess for HvfNoVtlProtections<'a> {
     }
 }
 
+const LONG_SPIN_WAIT_COUNT: u32 = 0x800;
+
 impl NotifyLongSpinWait for HvfHypercallHandler<'_, '_> {
-    fn notify_long_spin_wait(&mut self, _spinwait_count: u64) -> hvdef::HvResult<()> {
+    fn notify_long_spin_wait(&mut self, spinwait_count: u64) -> hvdef::HvResult<()> {
         self.vp.inner.needs_yield.request_yield();
-        std::thread::yield_now();
+        if spinwait_count <= u64::from(LONG_SPIN_WAIT_COUNT) * 2 {
+            std::thread::yield_now();
+        } else {
+            // Under vCPU oversubscription, `sched_yield` on macOS keeps spinning
+            // threads on TH_RUN; park briefly so XNU schedules preempted barrier
+            // or lock-holder VPs onto physical cores.
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        Ok(())
+    }
+}
+
+fn for_each_sync_context_target(
+    self_vp: usize,
+    vp_count: usize,
+    processor_set: ProcessorSet<'_>,
+    flags: HvSyncContextFlags,
+    mut f: impl FnMut(usize),
+) -> Result<(), HvError> {
+    if flags.all_processors() {
+        for idx in 0..vp_count {
+            if idx != self_vp {
+                f(idx);
+            }
+        }
+        return Ok(());
+    }
+    for vp_idx in processor_set {
+        if vp_idx as usize >= vp_count {
+            return Err(HvError::InvalidParameter);
+        }
+    }
+    for vp_idx in processor_set {
+        let idx = vp_idx as usize;
+        if idx != self_vp {
+            f(idx);
+        }
+    }
+    Ok(())
+}
+
+fn exit_vcpus(vcpus: &[u64]) {
+    if vcpus.is_empty() {
+        return;
+    }
+    // SAFETY: `vcpus` points to `vcpus.len()` valid HVF vCPU IDs.
+    let res: Result<(), crate::abi::HvfError> =
+        unsafe { crate::abi::hv_vcpus_exit(vcpus.as_ptr(), vcpus.len() as u32) }.chk();
+    if let Err(err) = res {
+        tracelimit::error_ratelimited!(?err, "failed to force HVF vCPU exit");
+    }
+}
+
+impl SyncContext for HvfHypercallHandler<'_, '_> {
+    fn sync_context(
+        &mut self,
+        processor_set: ProcessorSet<'_>,
+        flags: HvSyncContextFlags,
+    ) -> hvdef::HvResult<()> {
+        let self_vp = self.vp.inner.vp_info.base.vp_index.index() as usize;
+        let vps = &self.vp.partition.vps;
+        let mut batch = [0u64; 64];
+        let mut count = 0usize;
+
+        for_each_sync_context_target(self_vp, vps.len(), processor_set, flags, |vp_idx| {
+            let vcpu = vps[vp_idx].vcpu.load(Ordering::SeqCst);
+            if vcpu != !0 {
+                batch[count] = vcpu;
+                count += 1;
+                if count == batch.len() {
+                    exit_vcpus(&batch);
+                    count = 0;
+                }
+            }
+        })?;
+
+        exit_vcpus(&batch[..count]);
         Ok(())
     }
 }
@@ -406,5 +489,38 @@ mod tests {
         let mut buf = [0xffu8; 64];
         gm.read_at(0x1000, &mut buf).unwrap();
         assert_eq!(buf, [0u8; 64]);
+    }
+
+    #[test]
+    fn sync_context_target_selection_excludes_self_and_validates_bounds() {
+        let mut out = Vec::new();
+        let masks = [0u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        for_each_sync_context_target(
+            1,
+            4,
+            set,
+            HvSyncContextFlags::new().with_all_processors(true),
+            |vp| out.push(vp),
+        )
+        .unwrap();
+        assert_eq!(out, vec![0, 2, 3]);
+
+        out.clear();
+        let masks = [0b1011u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        for_each_sync_context_target(1, 4, set, HvSyncContextFlags::new(), |vp| out.push(vp))
+            .unwrap();
+        assert_eq!(out, vec![0, 3]);
+
+        // Out-of-range VP bit fails without invoking the callback on earlier bits.
+        out.clear();
+        let masks = [0b1_0001u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        assert_eq!(
+            for_each_sync_context_target(1, 4, set, HvSyncContextFlags::new(), |vp| out.push(vp)),
+            Err(HvError::InvalidParameter)
+        );
+        assert!(out.is_empty());
     }
 }
