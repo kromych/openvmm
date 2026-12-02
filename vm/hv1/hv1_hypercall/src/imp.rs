@@ -1073,3 +1073,21 @@ impl<T: RestorePartitionTime> HypercallDispatch<HvRestorePartitionTime> for T {
         })
     }
 }
+
+/// Defines the `HvNotifyLongSpinWait` hypercall.
+pub type HvNotifyLongSpinWait =
+    SimpleHypercall<u64, (), { HypercallCode::HvCallNotifyLongSpinWait.0 }>;
+
+/// Implements the `HvNotifyLongSpinWait` hypercall.
+pub trait NotifyLongSpinWait {
+    /// Notifies the hypervisor that the calling VP has spun for `spinwait_count` iterations.
+    fn notify_long_spin_wait(&mut self, spinwait_count: u64) -> HvResult<()>;
+}
+
+impl<T: NotifyLongSpinWait> HypercallDispatch<HvNotifyLongSpinWait> for T {
+    fn dispatch(&mut self, params: HypercallParameters<'_>) -> HypercallOutput {
+        HvNotifyLongSpinWait::run(params, |&spinwait_count| {
+            self.notify_long_spin_wait(spinwait_count)
+        })
+    }
+}
