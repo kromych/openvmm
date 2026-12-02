@@ -9,9 +9,26 @@
 pub use gicd::Distributor;
 pub use gicr::Redistributor;
 
+fn read_priority_byte(priority: &[u32], intid: usize) -> Option<u8> {
+    let word = *priority.get(intid / 4)?;
+    Some(word.to_le_bytes()[intid % 4])
+}
+
+fn write_priority_byte(priority: &mut [u32], intid: usize, val: u8) -> bool {
+    let Some(slot) = priority.get_mut(intid / 4) else {
+        return false;
+    };
+    let mut bytes = slot.to_le_bytes();
+    bytes[intid % 4] = val;
+    *slot = u32::from_le_bytes(bytes);
+    true
+}
+
 mod gicd {
     use super::Redistributor;
     use super::gicr::SharedState;
+    use super::read_priority_byte;
+    use super::write_priority_byte;
     use aarch64defs::MpidrEl1;
     use aarch64defs::SystemReg;
     use aarch64defs::gic::GicdCtlr;
@@ -441,6 +458,11 @@ mod gicd {
             }
             let address = GicdRegister(address as u16);
             let handled = match data.len() {
+                1 if GicdRegister::IPRIORITYR.contains(&address.0) => {
+                    let intid = (address.0 - GicdRegister::IPRIORITYR.start) as usize;
+                    data[0] = read_priority_byte(&self.state.lock().priority, intid).unwrap_or(0);
+                    true
+                }
                 4 => {
                     if let Some(v) = self.read32(address) {
                         data.copy_from_slice(&v.to_ne_bytes());
@@ -492,6 +514,13 @@ mod gicd {
             }
             let address = GicdRegister(address as u16);
             let handled = match data.len() {
+                1 if GicdRegister::IPRIORITYR.contains(&address.0) => {
+                    let intid = (address.0 - GicdRegister::IPRIORITYR.start) as usize;
+                    if intid >= 32 {
+                        write_priority_byte(&mut self.state.lock().priority, intid, data[0]);
+                    }
+                    true
+                }
                 4 => self.write32(address, u32::from_ne_bytes(data.try_into().unwrap())),
                 8 => self.write64(address, u64::from_ne_bytes(data.try_into().unwrap())),
                 _ => false,
@@ -504,6 +533,8 @@ mod gicd {
 }
 
 mod gicr {
+    use super::read_priority_byte;
+    use super::write_priority_byte;
     use aarch64defs::MpidrEl1;
     use aarch64defs::gic::GicrCtlr;
     use aarch64defs::gic::GicrRdRegister;
@@ -588,6 +619,11 @@ mod gicr {
             } else {
                 let address = GicrSgiRegister(address as u16);
                 let handled = match data.len() {
+                    1 if GicrSgiRegister::IPRIORITYR.contains(&address.0) => {
+                        let intid = (address.0 - GicrSgiRegister::IPRIORITYR.start) as usize;
+                        data[0] = read_priority_byte(&self.mutable.lock().priority, intid).unwrap();
+                        true
+                    }
                     4 => {
                         if let Some(v) = self.sgi_read32(address) {
                             data.copy_from_slice(&v.to_ne_bytes());
@@ -638,6 +674,15 @@ mod gicr {
             } else {
                 let address = GicrSgiRegister(address as u16);
                 let handled = match data.len() {
+                    1 if GicrSgiRegister::IPRIORITYR.contains(&address.0) => {
+                        let intid = (address.0 - GicrSgiRegister::IPRIORITYR.start) as usize;
+                        assert!(write_priority_byte(
+                            &mut self.mutable.lock().priority,
+                            intid,
+                            data[0],
+                        ));
+                        true
+                    }
                     4 => {
                         let data = u32::from_ne_bytes(data.try_into().unwrap());
                         self.sgi_write32(address, data)
@@ -950,5 +995,40 @@ mod tests {
         distributor.set_pending(130, false);
         assert!(!distributor.irq_pending(&redistributor));
         assert_eq!(distributor.ack(&mut redistributor, true), 1023);
+    }
+
+    #[test]
+    fn byte_priority_access_updates_single_interrupt_lane() {
+        let (distributor, _redistributor) = spi(39, false);
+
+        // Byte writes and reads on GICD_IPRIORITYR (SPIs 35 and 39).
+        let gicd_word = u64::from(GicdRegister::IPRIORITYR.start) + 32;
+        assert!(distributor.write(gicd_word, &0x11223344u32.to_le_bytes()));
+        assert!(distributor.write(gicd_word + 3, &[0x40]));
+        assert!(distributor.write(gicd_word + 7, &[0x50]));
+
+        let mut word = [0u8; 4];
+        assert!(distributor.read(gicd_word, &mut word));
+        assert_eq!(u32::from_le_bytes(word), 0x40223344);
+
+        let mut byte = [0u8; 1];
+        assert!(distributor.read(gicd_word + 3, &mut byte));
+        assert_eq!(byte, [0x40]);
+        assert!(distributor.read(gicd_word + 7, &mut byte));
+        assert_eq!(byte, [0x50]);
+
+        // Byte writes and reads on GICR_IPRIORITYR (SGI 8 and PPI 27).
+        let gicr_sgi_prio =
+            0x20000 + 0x10000 + u64::from(aarch64defs::gic::GicrSgiRegister::IPRIORITYR.start);
+        assert!(distributor.write(gicr_sgi_prio + 8, &0xaabbccddu32.to_le_bytes()));
+        assert!(distributor.write(gicr_sgi_prio + 8, &[0x30]));
+        assert!(distributor.write(gicr_sgi_prio + 27, &[0x60]));
+
+        assert!(distributor.read(gicr_sgi_prio + 8, &mut word));
+        assert_eq!(u32::from_le_bytes(word), 0xaabbcc30);
+        assert!(distributor.read(gicr_sgi_prio + 8, &mut byte));
+        assert_eq!(byte, [0x30]);
+        assert!(distributor.read(gicr_sgi_prio + 27, &mut byte));
+        assert_eq!(byte, [0x60]);
     }
 }
