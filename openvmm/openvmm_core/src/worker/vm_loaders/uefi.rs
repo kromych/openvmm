@@ -278,10 +278,16 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     })
     .add(&flags);
 
-    // Emit the SMBIOS configuration: the system UUID (as the VM's `BiosGuid`)
-    // plus any overridden Type 1 strings. Rejects overrides the firmware can't
-    // honor.
+    // Emit the SMBIOS configuration: the system UUID (as the VM's `BiosGuid`),
+    // any overridden Type 1 strings, and the host's Type 4 processor version
+    // when available. Rejects overrides the firmware can't honor.
     add_smbios_blobs(&mut cfg, &settings.smbios)?;
+    if let Some(version) = default_processor_version() {
+        cfg.add_cstring(
+            config::BlobStructureType::SmbiosProcessorVersion,
+            version.as_bytes(),
+        );
+    }
 
     #[cfg(guest_arch = "aarch64")]
     {
@@ -416,6 +422,33 @@ fn add_smbios_blobs(
     }
 
     Ok(())
+}
+
+/// Queries the host CPU brand string for SMBIOS Type 4 (`Processor Version`)
+/// when the guest architecture matches the host architecture.
+fn default_processor_version() -> Option<String> {
+    cfg_select! {
+        target_os = "macos" => {
+            if !cfg!(guest_is_native) {
+                return None;
+            }
+            let raw = pal::unix::sysctl_by_name(c"machdep.cpu.brand_string").ok()?;
+            sanitize_smbios_processor_version(&raw).map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+/// Sanitizes raw host bytes into a printable ASCII, non-empty SMBIOS string.
+#[cfg_attr(not(any(test, target_os = "macos")), expect(dead_code))]
+fn sanitize_smbios_processor_version(raw: &[u8]) -> Option<&str> {
+    const MAX_SMBIOS_PROCESSOR_VERSION_LEN: usize = 64;
+    let bytes = raw.split(|&b| b == 0).next().unwrap_or(raw);
+    let s = std::str::from_utf8(bytes).ok()?.trim();
+    if s.is_empty() || !s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return None;
+    }
+    Some(s[..s.len().min(MAX_SMBIOS_PROCESSOR_VERSION_LEN)].trim_end())
 }
 
 #[cfg(test)]
@@ -616,5 +649,45 @@ mod tests {
             }
             assert!(check_firmware_version(&image, true).is_ok());
         }
+    }
+
+    #[test]
+    fn processor_version_sanitization() {
+        assert_eq!(
+            sanitize_smbios_processor_version(b"Apple M1 Ultra\0"),
+            Some("Apple M1 Ultra")
+        );
+        assert_eq!(
+            sanitize_smbios_processor_version(b"  Apple M1 Ultra  \n\0"),
+            Some("Apple M1 Ultra")
+        );
+        assert_eq!(sanitize_smbios_processor_version(b""), None);
+        assert_eq!(sanitize_smbios_processor_version(b"\0"), None);
+        assert_eq!(sanitize_smbios_processor_version(b"   \0"), None);
+        assert_eq!(
+            sanitize_smbios_processor_version(b"Apple M1\0extra"),
+            Some("Apple M1")
+        );
+        assert_eq!(sanitize_smbios_processor_version(b"Bad\x07Char\0"), None);
+        assert_eq!(sanitize_smbios_processor_version(b"Bad\xc2\xae\0"), None);
+
+        let long = [b'A'; 80];
+        assert_eq!(
+            sanitize_smbios_processor_version(&long).map(str::len),
+            Some(64)
+        );
+        let mut space_at_64 = vec![b'A'; 62];
+        space_at_64.extend_from_slice(b"   trailing");
+        assert_eq!(
+            sanitize_smbios_processor_version(&space_at_64).map(str::len),
+            Some(62)
+        );
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", guest_is_native))]
+    fn macos_default_processor_version_is_populated() {
+        let version = default_processor_version().expect("expected macOS CPU brand string");
+        assert!(!version.is_empty());
     }
 }

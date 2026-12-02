@@ -122,6 +122,9 @@ vfio_assigned_device.workspace = true
 vfio_assigned_device_resources.workspace = true
 vmgs_broker = { workspace = true, features = ["encryption"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+pal.workspace = true
+
 [build-dependencies]
 build_rs_guest_arch.workspace = true
 
