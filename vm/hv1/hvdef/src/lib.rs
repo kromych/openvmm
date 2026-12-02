@@ -2993,6 +2993,10 @@ registers! {
         MairEl1 = 0x0004000b,
         VbarEl1 = 0x0004000c,
         ElrEl1 = 0x00040015,
+        SyntheticException = 0x00040400,
+
+        PartitionInfoPage = 0x00090015,
+        SyncContext = 0x00090016,
     }
 }
 
