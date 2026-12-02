@@ -737,6 +737,7 @@ open_enum! {
         HvCallFlushVirtualAddressSpaceEx = 0x0013,
         HvCallFlushVirtualAddressListEx = 0x0014,
         HvCallSendSyntheticClusterIpiEx = 0x0015,
+        HvCallSyncContext = 0x0019,
         HvCallInstallIntercept = 0x004d,
         HvCallGetVpRegisters = 0x0050,
         HvCallSetVpRegisters = 0x0051,
@@ -2543,6 +2544,21 @@ pub mod hypercall {
         pub reference_time_in_100_ns: u64,
         pub tsc: u64,
     }
+
+    #[bitfield(u64)]
+    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+    pub struct HvSyncContextFlags {
+        pub all_processors: bool,
+        #[bits(63)]
+        pub reserved: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+    pub struct SyncContext {
+        pub flags: HvSyncContextFlags,
+        pub processor_mask: u64,
+    }
 }
 
 macro_rules! registers {
@@ -2995,6 +3011,7 @@ registers! {
         ElrEl1 = 0x00040015,
         SyntheticException = 0x00040400,
 
+        InterfaceVersion = 0x00090006,
         PartitionInfoPage = 0x00090015,
         SyncContext = 0x00090016,
     }

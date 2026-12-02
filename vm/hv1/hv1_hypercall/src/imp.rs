@@ -1091,3 +1091,31 @@ impl<T: NotifyLongSpinWait> HypercallDispatch<HvNotifyLongSpinWait> for T {
         })
     }
 }
+
+/// Defines the `HvSyncContext` hypercall.
+pub type HvSyncContext =
+    SimpleHypercall<defs::SyncContext, (), { HypercallCode::HvCallSyncContext.0 }>;
+
+/// Implements the `HvSyncContext` hypercall.
+pub trait SyncContext {
+    /// Synchronizes execution context across the specified processors.
+    fn sync_context(
+        &mut self,
+        processor_set: ProcessorSet<'_>,
+        flags: defs::HvSyncContextFlags,
+    ) -> HvResult<()>;
+}
+
+impl<T: SyncContext> HypercallDispatch<HvSyncContext> for T {
+    fn dispatch(&mut self, params: HypercallParameters<'_>) -> HypercallOutput {
+        HvSyncContext::run(params, |input| {
+            if input.flags.reserved() != 0 {
+                return Err(HvError::InvalidParameter);
+            }
+            let masks = &[input.processor_mask];
+            let processors =
+                ProcessorSet::from_processor_masks(1, masks).ok_or(HvError::InvalidParameter)?;
+            self.sync_context(processors, input.flags)
+        })
+    }
+}
