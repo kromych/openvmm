@@ -56,21 +56,71 @@ impl Arm64RegisterState for HvfHypercallHandler<'_, '_> {
     }
 }
 
+fn validate_target(
+    partition_id: u64,
+    vp_index: u32,
+    vtl: Option<Vtl>,
+    self_vp: u32,
+) -> Result<(), HvError> {
+    if partition_id != hvdef::HV_PARTITION_ID_SELF
+        || (vp_index != hvdef::HV_VP_INDEX_SELF && vp_index != self_vp)
+    {
+        return Err(HvError::InvalidParameter);
+    }
+    if vtl.is_some_and(|vtl| vtl != Vtl::Vtl0) {
+        return Err(HvError::AccessDenied);
+    }
+    Ok(())
+}
+
+fn validate_overlay_page(guest_memory: &guestmem::GuestMemory, raw: u64) -> Result<u64, HvError> {
+    let reg = hvdef::HvRegisterVpAssistPage::from(raw);
+    let canonical = u64::from(
+        hvdef::HvRegisterVpAssistPage::new()
+            .with_enabled(reg.enabled())
+            .with_gpa_page_number(reg.gpa_page_number()),
+    );
+    if raw != canonical {
+        return Err(HvError::InvalidParameter);
+    }
+    if reg.enabled() {
+        let gpa = reg
+            .gpa_page_number()
+            .checked_mul(hvdef::HV_PAGE_SIZE)
+            .ok_or(HvError::InvalidParameter)?;
+        guest_memory
+            .fill_at(gpa, 0, hvdef::HV_PAGE_SIZE as usize)
+            .map_err(|_| HvError::InvalidParameter)?;
+    }
+    Ok(raw)
+}
+
 impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
     fn get_vp_registers(
         &mut self,
         partition_id: u64,
         vp_index: u32,
-        _vtl: Option<Vtl>,
+        vtl: Option<Vtl>,
         registers: &[hvdef::HvRegisterName],
         output: &mut [hvdef::HvRegisterValue],
     ) -> HvRepResult {
-        if partition_id != hvdef::HV_PARTITION_ID_SELF || vp_index != hvdef::HV_VP_INDEX_SELF {
-            return Err((HvError::InvalidParameter, 0));
-        }
+        validate_target(
+            partition_id,
+            vp_index,
+            vtl,
+            self.vp.inner.vp_info.base.vp_index.index(),
+        )
+        .map_err(|e| (e, 0))?;
 
         for (i, (&name, output)) in registers.iter().zip(output).enumerate() {
             *output = match name.into() {
+                r if (HvArm64RegisterName::Sint0..=HvArm64RegisterName::Eom).contains(&r)
+                    || (HvArm64RegisterName::Stimer0Config..=HvArm64RegisterName::Stimer3Count)
+                        .contains(&r) =>
+                {
+                    self.vp.hv1.read_reg(name).map_err(|e| (e, i))?
+                }
+                HvArm64RegisterName::VpRuntime => 0u64.into(),
                 HvArm64RegisterName::TimeRefCount => {
                     self.vp.partition.vmtime.now().as_100ns().into()
                 }
@@ -82,25 +132,64 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
                     .guest_os_id
                     .load(Ordering::Relaxed)
                     .into(),
-                HvArm64RegisterName::Sipp => self.vp.hv1.simp().into(),
-                HvArm64RegisterName::Sifp => self.vp.hv1.siefp().into(),
-                HvArm64RegisterName::Scontrol => self.vp.hv1.scontrol().into(),
-                r if (HvArm64RegisterName::Sint0..=HvArm64RegisterName::Sint15).contains(&r) => {
-                    self.vp
-                        .hv1
-                        .sint((r.0 - HvArm64RegisterName::Sint0.0) as u8)
+                HvArm64RegisterName::VpAssistPage => self.vp.vp_assist_page.into(),
+                HvArm64RegisterName::PartitionInfoPage => self
+                    .vp
+                    .partition
+                    .hv1
+                    .partition_info_page
+                    .load(Ordering::Relaxed)
+                    .into(),
+                HvArm64RegisterName::SyncContext => self.vp.sync_context.into(),
+                HvArm64RegisterName::SyntheticException => {
+                    self.vp.synthetic_exception_vector.into()
+                }
+                HvArm64RegisterName::HypervisorVersion => 0u128.into(),
+                HvArm64RegisterName::PrivilegesAndFeaturesInfo => {
+                    let privs = hvdef::HvPartitionPrivilege::new()
+                        .with_access_vp_runtime_msr(true)
+                        .with_access_partition_reference_counter(true)
+                        .with_access_synic_msrs(true)
+                        .with_access_synthetic_timer_msrs(true)
+                        .with_access_apic_msrs(true)
+                        .with_access_hypercall_msrs(true)
+                        .with_access_vp_index(true)
+                        .with_post_messages(true)
+                        .with_signal_events(true)
+                        .with_access_vp_registers(true);
+                    u128::from(
+                        hvdef::HvFeatures::new()
+                            .with_privileges(privs)
+                            .with_direct_synthetic_timers(true)
+                            .with_guest_crash_regs_available(true),
+                    )
+                    .into()
+                }
+                HvArm64RegisterName::FeaturesInfo
+                | HvArm64RegisterName::ImplementationLimitsInfo
+                | HvArm64RegisterName::HardwareFeaturesInfo
+                | HvArm64RegisterName::CpuManagementFeaturesInfo
+                | HvArm64RegisterName::PasidFeaturesInfo
+                | HvArm64RegisterName::SkipLevelFeaturesInfo
+                | HvArm64RegisterName::NestedVirtFeaturesInfo
+                | HvArm64RegisterName::IptFeaturesInfo
+                | HvArm64RegisterName::IsolationConfiguration => 0u128.into(),
+                HvArm64RegisterName::GuestCrashCtl => {
+                    u64::from(hvdef::GuestCrashCtl::new().with_crash_notify(true)).into()
+                }
+                r if (HvArm64RegisterName::GuestCrashP0..=HvArm64RegisterName::GuestCrashP4)
+                    .contains(&r) =>
+                {
+                    let idx = (r.0 - HvArm64RegisterName::GuestCrashP0.0) as usize;
+                    self.vp.partition.hv1.guest_crash_p[idx]
+                        .load(Ordering::Relaxed)
                         .into()
                 }
-
-                HvArm64RegisterName::HypervisorVersion => 0u128.into(),
-                HvArm64RegisterName::PrivilegesAndFeaturesInfo => 0u128.into(),
-                HvArm64RegisterName::FeaturesInfo => 0u128.into(),
-
                 register => {
                     tracing::warn!(?register, "unsupported register get");
                     return Err((HvError::InvalidParameter, i));
                 }
-            }
+            };
         }
         Ok(())
     }
@@ -111,44 +200,83 @@ impl SetVpRegisters for HvfHypercallHandler<'_, '_> {
         &mut self,
         partition_id: u64,
         vp_index: u32,
-        _vtl: Option<Vtl>,
+        vtl: Option<Vtl>,
         registers: &[HvRegisterAssoc],
     ) -> HvRepResult {
-        if partition_id != hvdef::HV_PARTITION_ID_SELF || vp_index != hvdef::HV_VP_INDEX_SELF {
-            return Err((HvError::InvalidParameter, 0));
-        }
+        validate_target(
+            partition_id,
+            vp_index,
+            vtl,
+            self.vp.inner.vp_info.base.vp_index.index(),
+        )
+        .map_err(|e| (e, 0))?;
 
         for (i, &HvRegisterAssoc { name, value, .. }) in registers.iter().enumerate() {
             match name.into() {
+                r if (HvArm64RegisterName::Sint0..=HvArm64RegisterName::Eom).contains(&r)
+                    || (HvArm64RegisterName::Stimer0Config..=HvArm64RegisterName::Stimer3Count)
+                        .contains(&r) =>
+                {
+                    self.vp
+                        .hv1
+                        .write_reg(
+                            name,
+                            value,
+                            &mut HvfNoVtlProtections(&self.vp.partition.guest_memory),
+                        )
+                        .map_err(|e| (e, i))?;
+                }
                 HvArm64RegisterName::GuestOsId => self
                     .vp
                     .partition
                     .hv1
                     .guest_os_id
                     .store(value.as_u64(), Ordering::Relaxed),
-                HvArm64RegisterName::Sipp => self
-                    .vp
-                    .hv1
-                    .set_simp(
-                        value.as_u64(),
-                        &mut HvfNoVtlProtections(&self.vp.partition.guest_memory),
-                    )
-                    .map_err(|_| (HvError::InvalidParameter, 1))?,
-                HvArm64RegisterName::Sifp => self
-                    .vp
-                    .hv1
-                    .set_siefp(
-                        value.as_u64(),
-                        &mut HvfNoVtlProtections(&self.vp.partition.guest_memory),
-                    )
-                    .map_err(|_| (HvError::InvalidParameter, 1))?,
-                HvArm64RegisterName::Scontrol => self.vp.hv1.set_scontrol(value.as_u64()),
-                HvArm64RegisterName::Eom => {}
-                r if (HvArm64RegisterName::Sint0..=HvArm64RegisterName::Sint15).contains(&r) => {
-                    self.vp.hv1.set_sint(
-                        (r.0 - HvArm64RegisterName::Sint0.0) as usize,
-                        value.as_u64(),
-                    )
+                HvArm64RegisterName::VpAssistPage => {
+                    self.vp.vp_assist_page =
+                        validate_overlay_page(&self.vp.partition.guest_memory, value.as_u64())
+                            .map_err(|e| (e, i))?;
+                }
+                HvArm64RegisterName::PartitionInfoPage => {
+                    let val =
+                        validate_overlay_page(&self.vp.partition.guest_memory, value.as_u64())
+                            .map_err(|e| (e, i))?;
+                    self.vp
+                        .partition
+                        .hv1
+                        .partition_info_page
+                        .store(val, Ordering::Relaxed);
+                }
+                HvArm64RegisterName::SyncContext => {
+                    self.vp.sync_context = value.as_u64();
+                }
+                HvArm64RegisterName::SyntheticException => {
+                    self.vp.synthetic_exception_vector = value.as_u64();
+                }
+                r if (HvArm64RegisterName::GuestCrashP0..=HvArm64RegisterName::GuestCrashP4)
+                    .contains(&r) =>
+                {
+                    let idx = (r.0 - HvArm64RegisterName::GuestCrashP0.0) as usize;
+                    self.vp.partition.hv1.guest_crash_p[idx]
+                        .store(value.as_u64(), Ordering::Relaxed);
+                }
+                HvArm64RegisterName::GuestCrashCtl => {
+                    let [p0, p1, p2, p3, p4] = self
+                        .vp
+                        .partition
+                        .hv1
+                        .guest_crash_p
+                        .each_ref()
+                        .map(|p| p.load(Ordering::Relaxed));
+                    tracing::error!(
+                        p0 = format_args!("{p0:#x}"),
+                        p1 = format_args!("{p1:#x}"),
+                        p2 = format_args!("{p2:#x}"),
+                        p3 = format_args!("{p3:#x}"),
+                        p4 = format_args!("{p4:#x}"),
+                        ctl = format_args!("{:#x}", value.as_u64()),
+                        "guest reported crash"
+                    );
                 }
                 register => {
                     tracing::warn!(?register, "unsupported register set");
@@ -195,5 +323,72 @@ impl SignalEvent for HvfHypercallHandler<'_, '_> {
             .partition
             .synic_ports
             .handle_signal_event(Vtl::Vtl0, connection_id, flag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guestmem::GuestMemory;
+
+    #[test]
+    fn validate_target_accepts_self_and_rejects_foreign_vp_or_higher_vtl() {
+        assert_eq!(
+            validate_target(
+                hvdef::HV_PARTITION_ID_SELF,
+                hvdef::HV_VP_INDEX_SELF,
+                None,
+                2
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_target(hvdef::HV_PARTITION_ID_SELF, 2, Some(Vtl::Vtl0), 2),
+            Ok(())
+        );
+        assert_eq!(
+            validate_target(hvdef::HV_PARTITION_ID_SELF, 3, None, 2),
+            Err(HvError::InvalidParameter)
+        );
+        assert_eq!(
+            validate_target(1, hvdef::HV_VP_INDEX_SELF, None, 0),
+            Err(HvError::InvalidParameter)
+        );
+        assert_eq!(
+            validate_target(
+                hvdef::HV_PARTITION_ID_SELF,
+                hvdef::HV_VP_INDEX_SELF,
+                Some(Vtl::Vtl2),
+                0
+            ),
+            Err(HvError::AccessDenied)
+        );
+    }
+
+    #[test]
+    fn validate_overlay_page_checks_reserved_bits_and_zeroes_mapped_page() {
+        let gm = GuestMemory::allocate(0x2000);
+        gm.write_at(0x1000, &[0xaa; 64]).unwrap();
+
+        // Reserved bits 1..=11 must be rejected.
+        assert_eq!(
+            validate_overlay_page(&gm, 0x1003),
+            Err(HvError::InvalidParameter)
+        );
+
+        // Unmapped GPA must be rejected when enabled.
+        assert_eq!(
+            validate_overlay_page(&gm, 0x5001),
+            Err(HvError::InvalidParameter)
+        );
+
+        // Disabled value does not touch guest memory even if GPN is unmapped.
+        assert_eq!(validate_overlay_page(&gm, 0x5000), Ok(0x5000));
+
+        // Enabled mapped page is zeroed and returned.
+        assert_eq!(validate_overlay_page(&gm, 0x1001), Ok(0x1001));
+        let mut buf = [0xffu8; 64];
+        gm.read_at(0x1000, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 64]);
     }
 }

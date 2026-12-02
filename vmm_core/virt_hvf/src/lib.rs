@@ -530,6 +530,9 @@ struct HvfPartitionInner {
 #[derive(Inspect)]
 struct HvfHv1State {
     guest_os_id: AtomicU64,
+    partition_info_page: AtomicU64,
+    #[inspect(iter_by_index)]
+    guest_crash_p: [AtomicU64; 5],
     synic: GlobalSynic,
 }
 
@@ -537,6 +540,8 @@ impl HvfHv1State {
     fn new(max_vp_count: u32) -> Self {
         Self {
             guest_os_id: 0.into(),
+            partition_info_page: 0.into(),
+            guest_crash_p: Default::default(),
             synic: GlobalSynic::new(max_vp_count),
         }
     }
@@ -647,12 +652,15 @@ impl IdRegisters {
 /// Derives the guest CPU model from HVF's host capability baseline.
 ///
 /// Arm DDI 0601 (2026-06) defines `ID_AA64PFR0_EL1.GIC=0b0001` as the
-/// GICv3/v4 system-register interface. The default HVF VM does not enable EL2,
-/// and this backend does not preserve PMU, SVE, SME, NV, CnP, or EL3 state.
+/// GICv3/v4 system-register interface and `ID_AA64PFR0_EL1.EL2=0b0001` as
+/// AArch64 EL2 implemented (which Windows's ARM64 HAL checks before accepting
+/// `"MsHyperV"` as a hypervisor and enabling Hyper-V SynIC SGI interrupts).
+/// The guest still enters at EL1 with `ID_AA64MMFR2_EL1.NV=0`, and this backend
+/// does not preserve PMU, SVE, SME, NV, CnP, or EL3 state.
 fn id_register_policy(host: IdRegisters, ipa_range: IntermPhysAddrSize) -> IdRegisters {
     let pfr0 = ProcessorFeatures0El1::from(host.pfr0)
         .with_gic(GicCpuInterface::GICV3_OR_GICV4)
-        .with_el2(0)
+        .with_el2(1)
         .with_el3(0)
         .with_sve(0);
     let pfr1 = ProcessorFeatures1El1::from(host.pfr1).with_sme(0);
@@ -695,6 +703,9 @@ impl BindProcessor for HvfProcessorBinder {
             on: inner.vp_info.base.vp_index.is_bsp(),
             gicr: state.gicr,
             hv1: state.hv1,
+            vp_assist_page: 0,
+            sync_context: 0,
+            synthetic_exception_vector: 0,
             vmtime: state.vmtime,
         };
 
@@ -719,6 +730,9 @@ pub struct HvfProcessor<'a> {
     inner: &'a HvfVpInner,
     gicr: gic::Redistributor,
     hv1: ProcessorSynic,
+    vp_assist_page: u64,
+    sync_context: u64,
+    synthetic_exception_vector: u64,
     vmtime: VmTimeAccess,
     #[inspect(flatten)]
     vcpu: HvfVcpu,
@@ -1480,7 +1494,7 @@ mod tests {
 
         let expected_pfr0 = ProcessorFeatures0El1::from(host.pfr0)
             .with_gic(GicCpuInterface::GICV3_OR_GICV4)
-            .with_el2(0)
+            .with_el2(1)
             .with_el3(0)
             .with_sve(0);
         let expected_pfr1 = ProcessorFeatures1El1::from(host.pfr1).with_sme(0);
@@ -1496,7 +1510,7 @@ mod tests {
         assert_eq!(guest.mmfr2, expected_mmfr2.into());
 
         assert_eq!(expected_pfr0.gic(), GicCpuInterface::GICV3_OR_GICV4);
-        assert_eq!(expected_pfr0.el2(), 0);
+        assert_eq!(expected_pfr0.el2(), 1);
         assert_eq!(expected_pfr0.el3(), 0);
         assert_eq!(expected_pfr0.sve(), 0);
         assert_eq!(expected_pfr1.sme(), 0);
