@@ -9,6 +9,9 @@
 pub use gicd::Distributor;
 pub use gicr::Redistributor;
 
+const IDLE_PRIORITY: u8 = 0xff;
+const SPURIOUS_INTID: u32 = 1023;
+
 fn read_priority_byte(priority: &[u32], intid: usize) -> Option<u8> {
     let word = *priority.get(intid / 4)?;
     Some(word.to_le_bytes()[intid % 4])
@@ -24,9 +27,34 @@ fn write_priority_byte(priority: &mut [u32], intid: usize, val: u8) -> bool {
     true
 }
 
+fn min_opt(a: Option<u8>, b: Option<u8>) -> Option<u8> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn can_signal(cand_prio: u8, pmr: u8, bpr: u8, running_prio: Option<u8>) -> bool {
+    if cand_prio >= pmr {
+        return false;
+    }
+    if let Some(rpr) = running_prio {
+        let group_mask = if bpr >= 7 { 0 } else { !0u8 << (bpr + 1) };
+        if (cand_prio & group_mask) >= (rpr & group_mask) {
+            return false;
+        }
+    }
+    true
+}
+
 mod gicd {
+    use super::IDLE_PRIORITY;
     use super::Redistributor;
+    use super::SPURIOUS_INTID;
+    use super::can_signal;
     use super::gicr::SharedState;
+    use super::min_opt;
     use super::read_priority_byte;
     use super::write_priority_byte;
     use aarch64defs::MpidrEl1;
@@ -59,6 +87,8 @@ mod gicd {
         #[inspect(iter_by_index)]
         active: Vec<u32>,
         #[inspect(iter_by_index)]
+        prio_active: Vec<u32>,
+        #[inspect(iter_by_index)]
         group: Vec<u32>,
         #[inspect(iter_by_index)]
         enable: Vec<u32>,
@@ -72,6 +102,45 @@ mod gicd {
         enable_grp1: bool,
     }
 
+    impl DistributorState {
+        fn running_priority(&self) -> Option<u8> {
+            let mut rpr = None;
+            for (i, &pa) in self.prio_active.iter().enumerate().skip(1) {
+                let mut mask = pa;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros();
+                    mask &= mask - 1;
+                    let intid = i * 32 + bit as usize;
+                    let prio = read_priority_byte(&self.priority, intid).unwrap_or(0);
+                    rpr = min_opt(rpr, Some(prio));
+                }
+            }
+            rpr
+        }
+
+        fn best_pending(&self, group1: bool) -> Option<(u32, u8)> {
+            let mut best: Option<(u32, u8)> = None;
+            for i in (1..self.pending.len()).rev() {
+                let grp = if group1 {
+                    self.group[i]
+                } else {
+                    !self.group[i]
+                };
+                let mut mask = self.pending[i] & !self.active[i] & self.enable[i] & grp;
+                while mask != 0 {
+                    let bit = 31 - mask.leading_zeros();
+                    mask &= !(1 << bit);
+                    let intid = i as u32 * 32 + bit;
+                    let prio = read_priority_byte(&self.priority, intid as usize).unwrap_or(0);
+                    if best.is_none_or(|(_, best_prio)| prio < best_prio) {
+                        best = Some((intid, prio));
+                    }
+                }
+            }
+            best
+        }
+    }
+
     impl Distributor {
         pub fn new(gicd_base: u64, gicr_range: MemoryRange, max_spis: u32) -> Self {
             let n = (max_spis as usize + 1) / 32;
@@ -79,6 +148,7 @@ mod gicd {
                 state: Mutex::new(DistributorState {
                     pending: vec![0; n],
                     active: vec![0; n],
+                    prio_active: vec![0; n],
                     group: vec![!0; n],
                     enable: vec![0; n],
                     cfg: vec![0; n * 2],
@@ -135,48 +205,103 @@ mod gicd {
             }
         }
 
-        pub fn irq_pending(&self, gicr: &Redistributor) -> bool {
-            if gicr.irq_pending() {
-                return true;
-            }
+        fn running_priority(&self, gicr: &Redistributor) -> Option<u8> {
+            let gicr_rpr = gicr.running_priority();
             if gicr.index != 0 {
-                return false;
+                return gicr_rpr;
+            }
+            min_opt(gicr_rpr, self.state.lock().running_priority())
+        }
+
+        pub fn irq_pending(&self, gicr: &Redistributor) -> bool {
+            let snap = gicr.cpu_if_snapshot();
+            if gicr.index != 0 {
+                return snap
+                    .g1
+                    .is_some_and(|(_, p)| can_signal(p, snap.pmr, snap.bpr1, snap.rpr))
+                    || snap
+                        .g0
+                        .is_some_and(|(_, p)| can_signal(p, snap.pmr, snap.bpr0, snap.rpr));
             }
             let state = self.state.lock();
-            state
-                .pending
-                .iter()
-                .zip(&state.active)
-                .zip(&state.enable)
-                .any(|((&p, &a), e)| p & !a & e != 0)
+            let rpr = min_opt(snap.rpr, state.running_priority());
+            let gicd_g1 = snap
+                .igrpen1
+                .then(|| state.best_pending(true))
+                .flatten()
+                .map(|(_, p)| p);
+            let gicd_g0 = snap
+                .igrpen0
+                .then(|| state.best_pending(false))
+                .flatten()
+                .map(|(_, p)| p);
+            let g1 = min_opt(snap.g1.map(|(_, p)| p), gicd_g1);
+            let g0 = min_opt(snap.g0.map(|(_, p)| p), gicd_g0);
+            g1.is_some_and(|p| can_signal(p, snap.pmr, snap.bpr1, rpr))
+                || g0.is_some_and(|p| can_signal(p, snap.pmr, snap.bpr0, rpr))
+        }
+
+        fn hppir(&self, gicr: &Redistributor, group1: bool) -> u32 {
+            let snap = gicr.cpu_if_snapshot();
+            let bpr = if group1 { snap.bpr1 } else { snap.bpr0 };
+            let grp_en = if group1 { snap.igrpen1 } else { snap.igrpen0 };
+            let gicr_cand = if group1 { snap.g1 } else { snap.g0 };
+            if gicr.index != 0 {
+                return match gicr_cand {
+                    Some((intid, p)) if can_signal(p, snap.pmr, bpr, snap.rpr) => intid,
+                    _ => SPURIOUS_INTID,
+                };
+            }
+            let state = self.state.lock();
+            let rpr = min_opt(snap.rpr, state.running_priority());
+            let gicd_cand = grp_en.then(|| state.best_pending(group1)).flatten();
+            let best = match (gicr_cand, gicd_cand) {
+                (Some((i1, p1)), Some((i2, p2))) => {
+                    if p2 < p1 {
+                        Some((i2, p2))
+                    } else {
+                        Some((i1, p1))
+                    }
+                }
+                (Some(c), None) | (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            match best {
+                Some((intid, p)) if can_signal(p, snap.pmr, bpr, rpr) => intid,
+                _ => SPURIOUS_INTID,
+            }
         }
 
         pub fn ack(&self, gicr: &mut Redistributor, group1: bool) -> u32 {
-            if let Some(intid) = gicr.ack(group1) {
-                return intid;
-            }
             if gicr.index != 0 {
-                return 1023;
+                return gicr.ack_group(group1, None).unwrap_or(SPURIOUS_INTID);
             }
             let mut state = self.state.lock();
             let state = &mut *state;
-            if let Some((i, ((p, a), e))) = state
-                .pending
-                .iter_mut()
-                .zip(&mut state.active)
-                .zip(&state.enable)
-                .enumerate()
-                .find(|(_, ((p, a), e))| **p & !**a & **e != 0)
-            {
-                let v = 31 - (*p & !*a & *e).leading_zeros();
-                *p &= !(1 << v);
-                *a |= 1 << v;
-                let intid = i as u32 * 32 + v;
-                tracing::debug!(intid, "gicd ack");
-                intid
-            } else {
-                1023
+            let gicd_rpr = state.running_priority();
+            let snap = gicr.cpu_if_snapshot();
+            let grp_en = if group1 { snap.igrpen1 } else { snap.igrpen0 };
+            let gicd_cand = grp_en.then(|| state.best_pending(group1)).flatten();
+
+            if let Some((spi_intid, spi_prio)) = gicd_cand {
+                let bpr = if group1 { snap.bpr1 } else { snap.bpr0 };
+                let gicr_cand = if group1 { snap.g1 } else { snap.g0 };
+                let rpr = min_opt(snap.rpr, gicd_rpr);
+                if gicr_cand.is_none_or(|(_, gicr_prio)| spi_prio < gicr_prio) {
+                    if can_signal(spi_prio, snap.pmr, bpr, rpr) {
+                        let word = spi_intid as usize / 32;
+                        let bit = spi_intid & 31;
+                        state.pending[word] &= !(1 << bit);
+                        state.active[word] |= 1 << bit;
+                        state.prio_active[word] |= 1 << bit;
+                        tracing::debug!(intid = spi_intid, "gicd ack");
+                        return spi_intid;
+                    }
+                    return SPURIOUS_INTID;
+                }
             }
+
+            gicr.ack_group(group1, gicd_rpr).unwrap_or(SPURIOUS_INTID)
         }
 
         pub fn write_sysreg(
@@ -189,8 +314,21 @@ mod gicd {
             match reg {
                 SystemReg::ICC_EOIR0_EL1 => self.eoi(gicr, false, value as u32),
                 SystemReg::ICC_EOIR1_EL1 => self.eoi(gicr, true, value as u32),
+                SystemReg::ICC_DIR_EL1 => self.deactivate(gicr, value as u32),
                 SystemReg::ICC_SGI0R_EL1 => self.sgi(gicr, false, value, wake),
                 SystemReg::ICC_SGI1R_EL1 => self.sgi(gicr, true, value, wake),
+                SystemReg::ICC_PMR_EL1 => gicr.set_pmr(value as u8),
+                SystemReg::ICC_BPR0_EL1 => gicr.set_bpr(false, value as u8),
+                SystemReg::ICC_BPR1_EL1 => gicr.set_bpr(true, value as u8),
+                SystemReg::ICC_CTLR_EL1 => gicr.set_ctlr(value),
+                SystemReg::ICC_IGRPEN0_EL1 => gicr.set_igrpen(false, value & 1 != 0),
+                SystemReg::ICC_IGRPEN1_EL1 => gicr.set_igrpen(true, value & 1 != 0),
+                SystemReg::ICC_AP0R0_EL1 | SystemReg::ICC_AP1R0_EL1 => {
+                    if value == 0 {
+                        gicr.clear_ap();
+                    }
+                }
+                SystemReg::ICC_SRE_EL1 => {}
                 _ => return false,
             }
             true
@@ -223,12 +361,28 @@ mod gicd {
             let v = match reg {
                 SystemReg::ICC_IAR0_EL1 => self.ack(gicr, false).into(),
                 SystemReg::ICC_IAR1_EL1 => self.ack(gicr, true).into(),
+                SystemReg::ICC_HPPIR0_EL1 => self.hppir(gicr, false).into(),
+                SystemReg::ICC_HPPIR1_EL1 => self.hppir(gicr, true).into(),
+                SystemReg::ICC_RPR_EL1 => {
+                    self.running_priority(gicr).unwrap_or(IDLE_PRIORITY).into()
+                }
+                SystemReg::ICC_PMR_EL1 => gicr.pmr().into(),
+                SystemReg::ICC_BPR0_EL1 => gicr.bpr(false).into(),
+                SystemReg::ICC_BPR1_EL1 => gicr.bpr(true).into(),
+                SystemReg::ICC_CTLR_EL1 => gicr.ctlr(),
+                SystemReg::ICC_IGRPEN0_EL1 => gicr.igrpen(false).into(),
+                SystemReg::ICC_IGRPEN1_EL1 => gicr.igrpen(true).into(),
+                SystemReg::ICC_AP0R0_EL1 | SystemReg::ICC_AP1R0_EL1 => 0,
+                SystemReg::ICC_SRE_EL1 => 0x7,
                 _ => return None,
             };
             Some(v)
         }
 
         fn eoi(&self, gicr: &mut Redistributor, group1: bool, intid: u32) {
+            if intid == SPURIOUS_INTID {
+                return;
+            }
             if intid < 32 {
                 gicr.eoi(group1, intid);
                 return;
@@ -237,8 +391,40 @@ mod gicd {
                 return;
             }
             tracing::debug!(intid, "gicd eoi");
-            let v = &mut self.state.lock().active[intid as usize / 32];
-            *v &= !(1 << (intid & 31));
+            let eoi_mode = gicr.eoi_mode();
+            let mut state = self.state.lock();
+            let word = intid as usize / 32;
+            let mask = !(1 << (intid & 31));
+            if let Some(pa) = state.prio_active.get_mut(word) {
+                *pa &= mask;
+            }
+            if !eoi_mode {
+                if let Some(a) = state.active.get_mut(word) {
+                    *a &= mask;
+                }
+            }
+        }
+
+        fn deactivate(&self, gicr: &mut Redistributor, intid: u32) {
+            if intid == SPURIOUS_INTID || !gicr.eoi_mode() {
+                return;
+            }
+            if intid < 32 {
+                gicr.deactivate(intid);
+                return;
+            }
+            if gicr.index != 0 {
+                return;
+            }
+            let mut state = self.state.lock();
+            let word = intid as usize / 32;
+            let mask = !(1 << (intid & 31));
+            if let Some(pa) = state.prio_active.get_mut(word) {
+                *pa &= mask;
+            }
+            if let Some(a) = state.active.get_mut(word) {
+                *a &= mask;
+            }
         }
 
         fn write32(&self, address: GicdRegister, value: u32) -> bool {
@@ -295,16 +481,24 @@ mod gicd {
                 r if GicdRegister::ISACTIVER.contains(&r.0) => {
                     let n = (r.0 & 0x7f) / 4;
                     if n != 0 {
-                        if let Some(active) = self.state.lock().active.get_mut(n as usize) {
+                        let mut state = self.state.lock();
+                        if let Some(active) = state.active.get_mut(n as usize) {
                             *active |= value;
+                        }
+                        if let Some(pa) = state.prio_active.get_mut(n as usize) {
+                            *pa |= value;
                         }
                     }
                 }
                 r if GicdRegister::ICACTIVER.contains(&r.0) => {
                     let n = (r.0 & 0x7f) / 4;
                     if n != 0 {
-                        if let Some(active) = self.state.lock().active.get_mut(n as usize) {
+                        let mut state = self.state.lock();
+                        if let Some(active) = state.active.get_mut(n as usize) {
                             *active &= !value;
+                        }
+                        if let Some(pa) = state.prio_active.get_mut(n as usize) {
+                            *pa &= !value;
                         }
                     }
                 }
@@ -533,6 +727,9 @@ mod gicd {
 }
 
 mod gicr {
+    use super::IDLE_PRIORITY;
+    use super::can_signal;
+    use super::min_opt;
     use super::read_priority_byte;
     use super::write_priority_byte;
     use aarch64defs::MpidrEl1;
@@ -568,6 +765,8 @@ mod gicr {
         #[inspect(hex)]
         active: u32,
         #[inspect(hex)]
+        prio_active: u32,
+        #[inspect(hex)]
         group: u32,
         #[inspect(hex)]
         enable: u32,
@@ -575,7 +774,55 @@ mod gicr {
         ppi_cfg: u32,
         #[inspect(iter_by_index)]
         priority: [u32; 8],
+        #[inspect(hex)]
+        pmr: u8,
+        bpr0: u8,
+        bpr1: u8,
+        cbpr: bool,
+        eoi_mode: bool,
+        igrpen0: bool,
+        igrpen1: bool,
         sleep: bool,
+    }
+
+    impl SharedMutState {
+        fn effective_bpr(&self, group1: bool) -> u8 {
+            if group1 && !self.cbpr {
+                self.bpr1
+            } else {
+                self.bpr0
+            }
+        }
+
+        fn running_priority(&self) -> Option<u8> {
+            let mut mask = self.prio_active;
+            let mut rpr = None;
+            while mask != 0 {
+                let intid = mask.trailing_zeros();
+                mask &= mask - 1;
+                let prio = read_priority_byte(&self.priority, intid as usize).unwrap_or(0);
+                rpr = min_opt(rpr, Some(prio));
+            }
+            rpr
+        }
+
+        fn best_pending(&self, pending: u32, group1: bool) -> Option<(u32, u8)> {
+            if (group1 && !self.igrpen1) || (!group1 && !self.igrpen0) {
+                return None;
+            }
+            let grp = if group1 { self.group } else { !self.group };
+            let mut mask = pending & !self.active & self.enable & grp;
+            let mut best: Option<(u32, u8)> = None;
+            while mask != 0 {
+                let intid = 31 - mask.leading_zeros();
+                mask &= !(1 << intid);
+                let prio = read_priority_byte(&self.priority, intid as usize).unwrap_or(0);
+                if best.is_none_or(|(_, best_prio)| prio < best_prio) {
+                    best = Some((intid, prio));
+                }
+            }
+            best
+        }
     }
 
     impl SharedState {
@@ -780,10 +1027,24 @@ mod gicr {
         fn sgi_write32(&self, address: GicrSgiRegister, data: u32) -> bool {
             match address {
                 GicrSgiRegister::IGROUPR0 => self.mutable.lock().group = data,
-                GicrSgiRegister::ISACTIVER0 => self.mutable.lock().active |= data,
-                GicrSgiRegister::ICACTIVER0 => self.mutable.lock().active &= !data,
+                GicrSgiRegister::ISACTIVER0 => {
+                    let mut state = self.mutable.lock();
+                    state.active |= data;
+                    state.prio_active |= data;
+                }
+                GicrSgiRegister::ICACTIVER0 => {
+                    let mut state = self.mutable.lock();
+                    state.active &= !data;
+                    state.prio_active &= !data;
+                }
                 GicrSgiRegister::ISENABLER0 => self.mutable.lock().enable |= data,
                 GicrSgiRegister::ICENABLER0 => self.mutable.lock().enable &= !data,
+                GicrSgiRegister::ISPENDR0 => {
+                    self.pending.fetch_or(data, Ordering::Relaxed);
+                }
+                GicrSgiRegister::ICPENDR0 => {
+                    self.pending.fetch_and(!data, Ordering::Relaxed);
+                }
                 GicrSgiRegister::ICFGR0 => {
                     // Cannot change trigger mode for SGIs.
                 }
@@ -799,6 +1060,17 @@ mod gicr {
         }
     }
 
+    pub(super) struct CpuIfSnapshot {
+        pub pmr: u8,
+        pub bpr0: u8,
+        pub bpr1: u8,
+        pub igrpen0: bool,
+        pub igrpen1: bool,
+        pub rpr: Option<u8>,
+        pub g0: Option<(u32, u8)>,
+        pub g1: Option<(u32, u8)>,
+    }
+
     impl Redistributor {
         pub(crate) fn new(index: usize, mpidr: u64, last: bool) -> (Self, Arc<SharedState>) {
             let shared = Arc::new(SharedState {
@@ -807,11 +1079,19 @@ mod gicr {
                 last,
                 mutable: Mutex::new(SharedMutState {
                     active: 0,
+                    prio_active: 0,
                     // Without EL3 firmware, default non-secure interrupts to Group 1NS.
                     group: !0,
                     enable: 0,
                     ppi_cfg: 0,
                     priority: [0; 8],
+                    pmr: IDLE_PRIORITY,
+                    bpr0: 0,
+                    bpr1: 0,
+                    cbpr: false,
+                    eoi_mode: false,
+                    igrpen0: true,
+                    igrpen1: true,
                     sleep: false,
                 }),
             });
@@ -828,13 +1108,80 @@ mod gicr {
             self.shared.pending.fetch_or(1 << intid, Ordering::Relaxed);
         }
 
-        pub(crate) fn irq_pending(&self) -> bool {
+        pub(super) fn running_priority(&self) -> Option<u8> {
+            self.shared.mutable.lock().running_priority()
+        }
+
+        pub(super) fn cpu_if_snapshot(&self) -> CpuIfSnapshot {
             let pending = self.shared.pending.load(Ordering::Relaxed);
-            if pending == 0 {
-                return false;
-            }
             let state = self.shared.mutable.lock();
-            (pending & !state.active & state.enable & state.group) != 0
+            CpuIfSnapshot {
+                pmr: state.pmr,
+                bpr0: state.effective_bpr(false),
+                bpr1: state.effective_bpr(true),
+                igrpen0: state.igrpen0,
+                igrpen1: state.igrpen1,
+                rpr: state.running_priority(),
+                g0: state.best_pending(pending, false),
+                g1: state.best_pending(pending, true),
+            }
+        }
+
+        pub(super) fn pmr(&self) -> u8 {
+            self.shared.mutable.lock().pmr
+        }
+
+        pub(super) fn set_pmr(&mut self, pmr: u8) {
+            self.shared.mutable.lock().pmr = pmr;
+        }
+
+        pub(super) fn bpr(&self, group1: bool) -> u8 {
+            let state = self.shared.mutable.lock();
+            if group1 { state.bpr1 } else { state.bpr0 }
+        }
+
+        pub(super) fn set_bpr(&mut self, group1: bool, bpr: u8) {
+            let mut state = self.shared.mutable.lock();
+            if group1 {
+                state.bpr1 = bpr & 7;
+            } else {
+                state.bpr0 = bpr & 7;
+            }
+        }
+
+        pub(super) fn ctlr(&self) -> u64 {
+            let state = self.shared.mutable.lock();
+            // PRIbits = 4 (5 priority bits, matching Apple Silicon / standard GICv3
+            // so guests only access ICC_AP0R0_EL1 / ICC_AP1R0_EL1), A3V = 1.
+            (4 << 8) | (1 << 15) | (u64::from(state.eoi_mode) << 1) | u64::from(state.cbpr)
+        }
+
+        pub(super) fn clear_ap(&mut self) {
+            self.shared.mutable.lock().prio_active = 0;
+        }
+
+        pub(super) fn set_ctlr(&mut self, ctlr: u64) {
+            let mut state = self.shared.mutable.lock();
+            state.cbpr = (ctlr & 1) != 0;
+            state.eoi_mode = (ctlr & (1 << 1)) != 0;
+        }
+
+        pub(super) fn eoi_mode(&self) -> bool {
+            self.shared.mutable.lock().eoi_mode
+        }
+
+        pub(super) fn igrpen(&self, group1: bool) -> bool {
+            let state = self.shared.mutable.lock();
+            if group1 { state.igrpen1 } else { state.igrpen0 }
+        }
+
+        pub(super) fn set_igrpen(&mut self, group1: bool, en: bool) {
+            let mut state = self.shared.mutable.lock();
+            if group1 {
+                state.igrpen1 = en;
+            } else {
+                state.igrpen0 = en;
+            }
         }
 
         pub fn is_pending_or_active(&self, intid: u32) -> bool {
@@ -842,26 +1189,48 @@ mod gicr {
             (self.shared.pending.load(Ordering::Relaxed) | state.active) & (1 << intid) != 0
         }
 
-        pub(crate) fn ack(&mut self, _group1: bool) -> Option<u32> {
+        #[cfg(test)]
+        pub(crate) fn ack(&mut self, group1: bool) -> Option<u32> {
+            self.ack_group(group1, None)
+        }
+
+        pub(super) fn ack_group(&mut self, group1: bool, extra_rpr: Option<u8>) -> Option<u32> {
             let pending = self.shared.pending.load(Ordering::Relaxed);
             if pending == 0 {
-                None
-            } else {
-                let mut state = self.shared.mutable.lock();
-                let intid = (pending & !state.active & state.enable & state.group).highest_one()?;
-                tracing::trace!(intid, "ack");
-                self.shared
-                    .pending
-                    .fetch_and(!(1 << intid), Ordering::Relaxed);
-                state.active |= 1 << intid;
-                Some(intid)
+                return None;
             }
+            let mut state = self.shared.mutable.lock();
+            let (intid, prio) = state.best_pending(pending, group1)?;
+            let rpr = min_opt(state.running_priority(), extra_rpr);
+            let bpr = state.effective_bpr(group1);
+            if !can_signal(prio, state.pmr, bpr, rpr) {
+                return None;
+            }
+            tracing::trace!(intid, prio, "ack");
+            self.shared
+                .pending
+                .fetch_and(!(1 << intid), Ordering::Relaxed);
+            state.active |= 1 << intid;
+            state.prio_active |= 1 << intid;
+            Some(intid)
         }
 
         pub(crate) fn eoi(&mut self, _group1: bool, intid: u32) {
             assert!(intid < 32);
             tracing::trace!(intid, "eoi");
-            self.shared.mutable.lock().active &= !(1 << intid);
+            let mut state = self.shared.mutable.lock();
+            state.prio_active &= !(1 << intid);
+            if !state.eoi_mode {
+                state.active &= !(1 << intid);
+            }
+        }
+
+        pub(super) fn deactivate(&mut self, intid: u32) {
+            assert!(intid < 32);
+            tracing::trace!(intid, "dir");
+            let mut state = self.shared.mutable.lock();
+            state.prio_active &= !(1 << intid);
+            state.active &= !(1 << intid);
         }
     }
 
@@ -891,10 +1260,18 @@ mod gicr {
                 &((1u32 << 0) | (1u32 << 31)).to_le_bytes(),
             ));
             assert_eq!(distributor.ack(&mut gicr, true), 63);
+            // Equal-priority SPI 32 cannot preempt active SPI 63 until EOI.
+            assert_eq!(distributor.ack(&mut gicr, true), 1023);
+            assert!(distributor.write_sysreg(
+                &mut gicr,
+                aarch64defs::SystemReg::ICC_EOIR1_EL1,
+                63,
+                |_| {},
+            ));
             assert_eq!(distributor.ack(&mut gicr, true), 32);
             assert_eq!(distributor.ack(&mut gicr, true), 1023);
 
-            distributor.set_pending(63, true);
+            distributor.set_pending(32, true);
             assert_eq!(distributor.ack(&mut gicr, true), 1023);
         }
 
@@ -912,14 +1289,18 @@ mod gicr {
                 shared.sgi_write32(GicrSgiRegister::ISENABLER0, (1 << 0) | (1 << 7) | (1 << 31),)
             );
             assert_eq!(gicr.ack(true), Some(31));
-            assert_eq!(gicr.ack(true), Some(7));
-            assert_eq!(gicr.ack(true), Some(0));
+            // Equal-priority interrupts wait until the active interrupt EOIs.
             assert_eq!(gicr.ack(true), None);
-
             gicr.raise(31);
             assert_eq!(gicr.ack(true), None);
             gicr.eoi(true, 31);
             assert_eq!(gicr.ack(true), Some(31));
+            gicr.eoi(true, 31);
+            assert_eq!(gicr.ack(true), Some(7));
+            gicr.eoi(true, 7);
+            assert_eq!(gicr.ack(true), Some(0));
+            gicr.eoi(true, 0);
+            assert_eq!(gicr.ack(true), None);
         }
     }
 }
@@ -1030,5 +1411,62 @@ mod tests {
         assert_eq!(byte, [0x30]);
         assert!(distributor.read(gicr_sgi_prio + 27, &mut byte));
         assert_eq!(byte, [0x60]);
+    }
+
+    #[test]
+    fn running_priority_and_pmr_prevent_lower_priority_preemption() {
+        let (distributor, mut gicr) = spi(39, true);
+        let sgi_base = 0x20000 + 0x10000;
+        let prio_base = sgi_base + u64::from(aarch64defs::gic::GicrSgiRegister::IPRIORITYR.start);
+        let enable_addr = sgi_base + u64::from(aarch64defs::gic::GicrSgiRegister::ISENABLER0.0);
+
+        // Configure SGI 0 (prio 0x10), SGI 4 (prio 0x20), and SGI 8 (prio 0xb0).
+        assert!(distributor.write(prio_base, &[0x10]));
+        assert!(distributor.write(prio_base + 4, &[0x20]));
+        assert!(distributor.write(prio_base + 8, &[0xb0]));
+        assert!(distributor.write(
+            enable_addr,
+            &((1u32 << 0) | (1 << 4) | (1 << 8)).to_le_bytes()
+        ));
+
+        // PMR = 0x80 masks SGI 8 (0xb0) while allowing SGI 4 (0x20).
+        assert!(distributor.write_sysreg(&mut gicr, SystemReg::ICC_PMR_EL1, 0x80, |_| {}));
+        gicr.raise(8);
+        assert!(!distributor.irq_pending(&gicr));
+        assert_eq!(distributor.ack(&mut gicr, true), 1023);
+
+        // Unmask PMR = 0xff, raise SGI 4 (0x20) alongside pending SGI 8 (0xb0):
+        // SGI 4 must be acknowledged first, and while SGI 4 is active, SGI 8
+        // must NOT preempt it.
+        assert!(distributor.write_sysreg(&mut gicr, SystemReg::ICC_PMR_EL1, 0xff, |_| {}));
+        gicr.raise(4);
+        assert_eq!(distributor.ack(&mut gicr, true), 4);
+        assert_eq!(
+            distributor.read_sysreg(&mut gicr, SystemReg::ICC_RPR_EL1),
+            Some(0x20)
+        );
+        assert!(!distributor.irq_pending(&gicr));
+        assert_eq!(distributor.ack(&mut gicr, true), 1023);
+
+        // Higher-priority SGI 0 (0x10 < 0x20) CAN preempt SGI 4 when BPR1 = 0,
+        // unless BPR1 = 7 disables preemption.
+        gicr.raise(0);
+        assert!(distributor.write_sysreg(&mut gicr, SystemReg::ICC_BPR1_EL1, 7, |_| {}));
+        assert!(!distributor.irq_pending(&gicr));
+        assert!(distributor.write_sysreg(&mut gicr, SystemReg::ICC_BPR1_EL1, 0, |_| {}));
+        assert!(distributor.irq_pending(&gicr));
+        assert_eq!(distributor.ack(&mut gicr, true), 0);
+
+        // EOI SGI 0 then SGI 4; deferred SGI 8 now becomes signalable.
+        assert!(distributor.write_sysreg(&mut gicr, SystemReg::ICC_EOIR1_EL1, 0, |_| {}));
+        assert!(!distributor.irq_pending(&gicr));
+        assert!(distributor.write_sysreg(&mut gicr, SystemReg::ICC_EOIR1_EL1, 4, |_| {}));
+        assert!(distributor.irq_pending(&gicr));
+        assert_eq!(distributor.ack(&mut gicr, true), 8);
+        assert!(distributor.write_sysreg(&mut gicr, SystemReg::ICC_EOIR1_EL1, 8, |_| {}));
+        assert_eq!(
+            distributor.read_sysreg(&mut gicr, SystemReg::ICC_RPR_EL1),
+            Some(0xff)
+        );
     }
 }
