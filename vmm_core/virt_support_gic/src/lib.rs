@@ -253,8 +253,14 @@ mod gicd {
     }
 
     impl Distributor {
+        /// Creates a distributor for `max_spis` SPIs, which follow the 32
+        /// SGIs and PPIs: a multiple of 32 from 32 through 992.
         pub fn new(gicd_base: u64, gicr_range: MemoryRange, max_spis: u32) -> Self {
-            let n = (max_spis as usize + 1) / 32;
+            assert!(
+                max_spis.is_multiple_of(32) && (32..=992).contains(&max_spis),
+                "invalid GIC SPI count {max_spis}"
+            );
+            let n = (32 + max_spis) as usize / 32;
             Self {
                 state: Mutex::new(DistributorState {
                     pending: vec![0; n],
@@ -295,6 +301,10 @@ mod gicd {
         }
 
         pub fn set_pending(&self, intid: u32, pending: bool) -> Option<u32> {
+            if !(32..=self.max_spi_intid).contains(&intid) {
+                tracelimit::warn_ratelimited!(intid, "ignoring out-of-range SPI");
+                return None;
+            }
             let mut state = self.state.lock();
             let edge_triggered = state.cfg[intid as usize / 16] & (2 << ((intid & 15) * 2)) != 0;
             if !pending && edge_triggered {
@@ -520,7 +530,7 @@ mod gicd {
                     3 << 4
                 }
                 GicdRegister::TYPER => GicdTyper::new()
-                    .with_it_lines_number(31)
+                    .with_it_lines_number((self.max_spi_intid / 32) as u8)
                     .with_security_extn(true)
                     .with_id_bits(5)
                     .into(),
@@ -1569,6 +1579,21 @@ mod tests {
 
         set_sysreg(&distributor, vp1, SystemReg::ICC_DIR_EL1, 40);
         assert_eq!(ack(&distributor, vp0, true), 40);
+    }
+
+    #[test]
+    fn spi_range_follows_the_interrupt_count() {
+        let (distributor, _gicrs) = distributor(1);
+        let mut word = [0u8; 4];
+        assert!(distributor.read(u64::from(GicdRegister::TYPER.0), &mut word));
+        assert_eq!(
+            aarch64defs::gic::GicdTyper::from(u32::from_le_bytes(word)).it_lines_number(),
+            192 / 32 - 1
+        );
+        assert_eq!(distributor.set_pending(191, true), Some(0));
+        assert_eq!(distributor.set_pending(192, true), None);
+        assert_eq!(distributor.set_pending(1000, true), None);
+        assert_eq!(distributor.set_pending(31, true), None);
     }
 
     #[test]
