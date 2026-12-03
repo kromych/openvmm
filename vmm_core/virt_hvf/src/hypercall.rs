@@ -12,6 +12,8 @@ use hv1_hypercall::NotifyLongSpinWait;
 use hv1_hypercall::PostMessage;
 use hv1_hypercall::SetVpRegisters;
 use hv1_hypercall::SignalEvent;
+use hv1_hypercall::SyncContext;
+use hv1_structs::ProcessorSet;
 use hvdef::HvArm64RegisterName;
 use hvdef::HvError;
 use hvdef::HvRegisterVpAssistPage;
@@ -19,6 +21,7 @@ use hvdef::HvSynicSint;
 use hvdef::HvSynicStimerConfig;
 use hvdef::Vtl;
 use hvdef::hypercall::HvRegisterAssoc;
+use hvdef::hypercall::HvSyncContextFlags;
 use inspect::Inspect;
 use std::sync::atomic::Ordering;
 
@@ -33,6 +36,7 @@ impl<'a, 'b> HvfHypercallHandler<'a, 'b> {
             hv1_hypercall::HvGetVpRegisters,
             hv1_hypercall::HvSetVpRegisters,
             hv1_hypercall::HvNotifyLongSpinWait,
+            hv1_hypercall::HvSyncContext,
             hv1_hypercall::HvPostMessage,
             hv1_hypercall::HvSignalEvent,
         ]
@@ -206,6 +210,7 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
                 HvArm64RegisterName::SyntheticException => {
                     self.vp.synthetic_exception_vector.into()
                 }
+                HvArm64RegisterName::InterfaceVersion => u32::from_le_bytes(*b"Hv#1").into(),
                 HvArm64RegisterName::HypervisorVersion => 0u128.into(),
                 HvArm64RegisterName::PrivilegesAndFeaturesInfo => {
                     u128::from(ADVERTISED_FEATURES).into()
@@ -367,6 +372,67 @@ impl NotifyLongSpinWait for HvfHypercallHandler<'_, '_> {
     }
 }
 
+fn for_each_sync_context_target(
+    self_vp: usize,
+    vp_count: usize,
+    processor_set: ProcessorSet<'_>,
+    flags: HvSyncContextFlags,
+    mut f: impl FnMut(usize),
+) -> Result<(), HvError> {
+    if flags.all_processors() {
+        for idx in 0..vp_count {
+            if idx != self_vp {
+                f(idx);
+            }
+        }
+        return Ok(());
+    }
+    for vp_idx in processor_set {
+        if vp_idx as usize >= vp_count {
+            return Err(HvError::InvalidParameter);
+        }
+    }
+    for vp_idx in processor_set {
+        let idx = vp_idx as usize;
+        if idx != self_vp {
+            f(idx);
+        }
+    }
+    Ok(())
+}
+
+impl SyncContext for HvfHypercallHandler<'_, '_> {
+    fn sync_context(
+        &mut self,
+        processor_set: ProcessorSet<'_>,
+        flags: HvSyncContextFlags,
+    ) -> hvdef::HvResult<()> {
+        let self_vp = self.vp.inner.vp_info.base.vp_index.index() as usize;
+        let vps = &self.vp.partition.vps;
+
+        // A VP that is not running guest code synchronizes its context when it
+        // next enters the guest. Force the running ones out, and wait for each
+        // to return from `hv_vcpu_run`.
+        let mut running = Vec::new();
+        for_each_sync_context_target(self_vp, vps.len(), processor_set, flags, |vp_idx| {
+            let vp = &vps[vp_idx];
+            let exits = vp.vcpu_run_exits.load(Ordering::Acquire);
+            if vp.in_vcpu_run.load(Ordering::Acquire) {
+                vp.cancel_run();
+                running.push((vp, exits));
+            }
+        })?;
+        for (vp, exits) in running {
+            while vp.in_vcpu_run.load(Ordering::Acquire)
+                && vp.vcpu_run_exits.load(Ordering::Acquire) == exits
+            {
+                std::thread::yield_now();
+            }
+        }
+        Ok(())
+    }
+}
+
 impl PostMessage for HvfHypercallHandler<'_, '_> {
     fn post_message(&mut self, connection_id: u32, message: &[u8]) -> hvdef::HvResult<()> {
         self.vp
@@ -499,5 +565,38 @@ mod tests {
             Ok(())
         );
         assert_eq!(validate_synic_vector(HvArm64RegisterName::Sipp, !0), Ok(()));
+    }
+
+    #[test]
+    fn sync_context_target_selection_excludes_self_and_validates_bounds() {
+        let mut out = Vec::new();
+        let masks = [0u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        for_each_sync_context_target(
+            1,
+            4,
+            set,
+            HvSyncContextFlags::new().with_all_processors(true),
+            |vp| out.push(vp),
+        )
+        .unwrap();
+        assert_eq!(out, vec![0, 2, 3]);
+
+        out.clear();
+        let masks = [0b1011u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        for_each_sync_context_target(1, 4, set, HvSyncContextFlags::new(), |vp| out.push(vp))
+            .unwrap();
+        assert_eq!(out, vec![0, 3]);
+
+        // Out-of-range VP bit fails without invoking the callback on earlier bits.
+        out.clear();
+        let masks = [0b1_0001u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        assert_eq!(
+            for_each_sync_context_target(1, 4, set, HvSyncContextFlags::new(), |vp| out.push(vp)),
+            Err(HvError::InvalidParameter)
+        );
+        assert!(out.is_empty());
     }
 }

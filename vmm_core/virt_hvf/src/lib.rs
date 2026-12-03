@@ -215,6 +215,7 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                     needs_yield: NeedsYield::new(),
                     vcpu: RwLock::new(!0),
                     in_vcpu_run: false.into(),
+                    vcpu_run_exits: 0.into(),
                     message_queues: hv1_emulator::message_queues::MessageQueues::new(),
                     waker: Default::default(),
                     vp_info,
@@ -574,6 +575,8 @@ struct HvfVpInner {
     vcpu: RwLock<u64>,
     /// Set from just before `hv_vcpu_run` until it returns.
     in_vcpu_run: AtomicBool,
+    /// Counts returns from `hv_vcpu_run`.
+    vcpu_run_exits: AtomicU64,
     message_queues: hv1_emulator::message_queues::MessageQueues,
     #[inspect(skip)]
     waker: RwLock<Option<Waker>>,
@@ -1319,6 +1322,7 @@ impl<'p> Processor for HvfProcessor<'p> {
 
             // SAFETY: we are not concurrently accessing `exit`.
             let result = unsafe { abi::hv_vcpu_run(self.vcpu.vcpu) }.chk();
+            self.inner.vcpu_run_exits.fetch_add(1, Ordering::Release);
             self.inner.in_vcpu_run.store(false, Ordering::Release);
             result.map_err(|err| dev.fatal_error(err.into()))?;
 
