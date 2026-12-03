@@ -1291,11 +1291,17 @@ impl<'p> Processor for HvfProcessor<'p> {
                                     _ => unreachable!(),
                                 }
                                 .to_ne_bytes();
-                                if !self
-                                    .partition
-                                    .gicd
-                                    .write(exception.physical_address, &data[..len])
-                                {
+                                if !self.partition.gicd.write(
+                                    exception.physical_address,
+                                    &data[..len],
+                                    |index| {
+                                        // This VP rechecks interrupts before
+                                        // reentering the guest.
+                                        if index != vp_index.index() as usize {
+                                            self.partition.vps[index].wake();
+                                        }
+                                    },
+                                ) {
                                     dev.write_mmio(
                                         vp_index,
                                         exception.physical_address,
