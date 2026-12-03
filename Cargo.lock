@@ -10215,6 +10215,7 @@ dependencies = [
  "hv1_structs",
  "hvdef",
  "inspect",
+ "inspect_counters",
  "memory_range",
  "open_enum",
  "parking_lot",
