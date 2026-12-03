@@ -24,6 +24,8 @@ use hvdef::hypercall::HvRegisterAssoc;
 use hvdef::hypercall::HvSyncContextFlags;
 use inspect::Inspect;
 use std::sync::atomic::Ordering;
+use zerocopy::FromZeros;
+use zerocopy::IntoBytes;
 
 pub(crate) struct HvfHypercallHandler<'a, 'b> {
     vp: &'a mut HvfProcessor<'b>,
@@ -71,8 +73,6 @@ impl Arm64RegisterState for HvfHypercallHandler<'_, '_> {
 const ADVERTISED_FEATURES: hvdef::HvFeatures = hv1_emulator::SUPPORTED_FEATURES
     .with_privileges(
         hv1_emulator::SUPPORTED_PRIVILEGES
-            // HVF does not provide the reference TSC page.
-            .with_access_partition_reference_tsc(false)
             .with_access_vp_runtime_msr(true)
             // There is no APIC on ARM64, but Windows resets during boot
             // without this privilege.
@@ -112,6 +112,10 @@ pub(crate) struct OverlayPageRegister {
 impl OverlayPageRegister {
     pub fn value(&self) -> u64 {
         self.value
+    }
+
+    fn enabled(&self) -> bool {
+        HvRegisterVpAssistPage::from(self.value).enabled()
     }
 
     fn write(&mut self, value: u64, guest_memory: &guestmem::GuestMemory) -> Result<(), HvError> {
@@ -186,9 +190,15 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
             *output = match name.into() {
                 r if is_synic_reg(r) => self.vp.hv1.read_reg(name).map_err(|e| (e, i))?,
                 HvArm64RegisterName::VpRuntime => 0u64.into(),
-                HvArm64RegisterName::TimeRefCount => {
-                    self.vp.partition.vmtime.now().as_100ns().into()
-                }
+                HvArm64RegisterName::TimeRefCount => self.vp.partition.reference_clock.now().into(),
+                HvArm64RegisterName::ReferenceTsc => self
+                    .vp
+                    .partition
+                    .hv1
+                    .reference_tsc_page
+                    .lock()
+                    .value()
+                    .into(),
                 HvArm64RegisterName::VpIndex => self.vp.inner.vp_info.base.vp_index.index().into(),
                 HvArm64RegisterName::GuestOsId => self
                     .vp
@@ -296,6 +306,27 @@ impl SetVpRegisters for HvfHypercallHandler<'_, '_> {
                     .lock()
                     .write(value.as_u64(), &self.vp.partition.guest_memory)
                     .map_err(|e| (e, i))?,
+                HvArm64RegisterName::ReferenceTsc => {
+                    let mut reg = self.vp.partition.hv1.reference_tsc_page.lock();
+                    reg.write(value.as_u64(), &self.vp.partition.guest_memory)
+                        .map_err(|e| (e, i))?;
+                    if reg.enabled() {
+                        let clock = &self.vp.partition.reference_clock;
+                        reg.page.restore_page(
+                            hvdef::HvReferenceTscPage {
+                                // The scale and offset never change, so the
+                                // sequence never needs to.
+                                tsc_sequence: 1,
+                                tsc_scale: clock.scale,
+                                tsc_offset: clock.offset,
+                                ..FromZeros::new_zeroed()
+                            }
+                            .as_bytes()
+                            .try_into()
+                            .unwrap(),
+                        );
+                    }
+                }
                 HvArm64RegisterName::SyncContext => {
                     self.vp.sync_context = value.as_u64();
                 }
@@ -526,7 +557,7 @@ mod tests {
         assert!(privileges.access_apic_msrs());
         assert!(privileges.access_synic_msrs());
         assert!(privileges.access_synthetic_timer_msrs());
-        assert!(!privileges.access_partition_reference_tsc());
+        assert!(privileges.access_partition_reference_tsc());
         assert!(privileges.access_partition_reference_counter());
         assert!(ADVERTISED_FEATURES.direct_synthetic_timers());
         assert!(ADVERTISED_FEATURES.guest_crash_regs_available());

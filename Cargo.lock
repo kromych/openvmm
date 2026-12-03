@@ -10225,6 +10225,7 @@ dependencies = [
  "virt_support_gic",
  "vm_topology",
  "vmcore",
+ "zerocopy",
 ]
 
 [[package]]
