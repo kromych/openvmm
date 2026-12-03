@@ -1133,6 +1133,7 @@ impl<'p> Processor for HvfProcessor<'p> {
             self.inner.needs_yield.maybe_yield().await;
 
             poll_fn(|cx| {
+                let mut rescanned_timers = false;
                 loop {
                     stop.check()?;
 
@@ -1176,6 +1177,8 @@ impl<'p> Processor for HvfProcessor<'p> {
                         let ref_duration = Duration::from_nanos_u128(u128::from(ref_diff) * 100);
                         let timeout = self.vmtime.now().wrapping_add(ref_duration);
                         self.vmtime.set_timeout_if_before(timeout);
+                    } else {
+                        self.vmtime.cancel_timeout();
                     }
 
                     if ready_sints != 0 {
@@ -1217,6 +1220,17 @@ impl<'p> Processor for HvfProcessor<'p> {
                             continue;
                         }
                         return Poll::Pending;
+                    }
+
+                    // Rescan once if a synthetic timer expired meanwhile, but no
+                    // more, so that a very short periodic timer cannot keep the
+                    // VP from entering the guest.
+                    if next_ref_time.is_some()
+                        && self.vmtime.poll_timeout(cx).is_ready()
+                        && !rescanned_timers
+                    {
+                        rescanned_timers = true;
+                        continue;
                     }
 
                     break Poll::Ready(Result::<_, VpHaltReason>::Ok(()));
