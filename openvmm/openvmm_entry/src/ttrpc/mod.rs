@@ -2407,6 +2407,8 @@ fn smbios_config_from_proto(
             family: reject_empty("system family", family)?,
             uuid,
         },
+        // The proto has no Type 4 (Processor Information) fields.
+        processor: Default::default(),
     })
 }
 
