@@ -209,6 +209,7 @@ mod gicd {
     use parking_lot::Mutex;
     use parking_lot::MutexGuard;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use vm_topology::processor::VpIndex;
 
     #[derive(Debug, Inspect)]
@@ -236,18 +237,35 @@ mod gicd {
         priority: Vec<u8>,
         #[inspect(iter_by_index)]
         route: Vec<u64>,
+        /// The VP index each SPI targets, decoded from `route`.
+        #[inspect(iter_by_index)]
+        target: Vec<u32>,
         enable_grp0: bool,
         enable_grp1: bool,
     }
 
     impl DistributorState {
-        /// Returns the highest-priority pending, enabled, inactive SPI.
-        fn best_pending(&self) -> Option<(u32, u8)> {
+        /// Returns the pending, enabled, inactive SPIs in word `i`.
+        fn deliverable(&self, i: usize) -> u32 {
+            self.pending[i] & !self.active[i] & self.enable[i]
+        }
+
+        /// Returns the highest-priority pending, enabled, inactive SPI that
+        /// targets VP `vp`.
+        fn best_pending(&self, vp: usize) -> Option<(u32, u8)> {
             highest_priority(
                 &self.priority,
-                (1..self.pending.len())
-                    .rev()
-                    .map(|i| (i, self.pending[i] & !self.active[i] & self.enable[i])),
+                (1..self.pending.len()).rev().map(|i| {
+                    let mut bits = self.deliverable(i);
+                    let mut candidates = bits;
+                    while let Some(bit) = candidates.highest_one() {
+                        candidates &= !(1 << bit);
+                        if self.target[i * 32 + bit as usize] as usize != vp {
+                            bits &= !(1 << bit);
+                        }
+                    }
+                    (i, bits)
+                }),
             )
         }
     }
@@ -269,6 +287,7 @@ mod gicd {
                     cfg: vec![0; n * 2],
                     priority: vec![0; n * 32],
                     route: vec![0; n * 64],
+                    target: vec![0; n * 32],
                     enable_grp0: false,
                     enable_grp1: false,
                 }),
@@ -317,18 +336,67 @@ mod gicd {
             }
             if pending {
                 *v |= mask;
-                Some(0)
+                let word = intid as usize / 32;
+                (state.deliverable(word) & mask != 0).then(|| self.notify(&state, intid))
             } else {
                 *v &= !mask;
                 None
             }
         }
 
-        /// Locks the SPI state if SPIs target `gicr`'s VP.
+        /// Records that SPI `intid` may be deliverable to its target VP and
+        /// returns that VP's index. Called with the distributor locked.
+        fn notify(&self, state: &DistributorState, intid: u32) -> u32 {
+            let vp = state.target[intid as usize];
+            self.gicr[vp as usize]
+                .spi_hint
+                .store(true, Ordering::Release);
+            vp
+        }
+
+        /// Records every deliverable SPI with its target VP, and calls `wake`
+        /// once for each of those VPs.
+        fn notify_deliverable(&self, mut wake: impl FnMut(usize)) {
+            let mut vps = Vec::new();
+            {
+                let state = self.state.lock();
+                for i in 1..state.pending.len() {
+                    let mut bits = state.deliverable(i);
+                    while let Some(bit) = bits.lowest_one() {
+                        bits &= !(1 << bit);
+                        vps.push(self.notify(&state, i as u32 * 32 + bit) as usize);
+                    }
+                }
+            }
+            vps.sort_unstable();
+            vps.dedup();
+            vps.into_iter().for_each(&mut wake);
+        }
+
+        /// Locks the SPI state if an SPI may be deliverable to `gicr`'s VP.
         ///
-        /// FUTURE: honor `GICD_IROUTER<n>`. All SPIs currently target VP 0.
+        /// The per-VP hint is only set and cleared with the distributor locked,
+        /// so clearing it when no SPI targets the VP cannot lose one; VPs with
+        /// no SPIs pending skip the lock entirely.
         fn spis(&self, gicr: &Redistributor) -> Option<MutexGuard<'_, DistributorState>> {
-            (gicr.index == 0).then(|| self.state.lock())
+            if !gicr.shared.spi_hint.load(Ordering::Acquire) {
+                return None;
+            }
+            let state = self.state.lock();
+            if state.best_pending(gicr.index).is_none() {
+                gicr.shared.spi_hint.store(false, Ordering::Relaxed);
+                return None;
+            }
+            Some(state)
+        }
+
+        /// Returns the index of the VP whose affinity matches `route`, or VP 0
+        /// if none does.
+        fn route_target(&self, route: u64) -> u32 {
+            self.gicr
+                .iter()
+                .position(|gicr| u64::from(gicr.mpidr) == route)
+                .unwrap_or(0) as u32
         }
 
         /// Returns the highest-priority pending interrupt in `group1`'s group
@@ -345,7 +413,7 @@ mod gicd {
                 return None;
             }
             let local = gicr.best_pending();
-            let spi = spis.and_then(|state| state.best_pending());
+            let spi = spis.and_then(|state| state.best_pending(gicr.index));
             // `min_by_key` returns the first minimum, so SGIs and PPIs win
             // priority ties.
             [local, spi]
@@ -390,27 +458,38 @@ mod gicd {
                 .map_or(SPURIOUS_INTID, |(intid, _)| intid)
         }
 
-        fn eoi(&self, gicr: &mut Redistributor, group1: bool, intid: u32) {
+        fn eoi(&self, gicr: &mut Redistributor, group1: bool, intid: u32) -> Option<usize> {
             if intid >= FIRST_SPECIAL_INTID {
-                return;
+                return None;
             }
             gicr.cpu.drop_priority(group1);
-            if !gicr.cpu.eoi_mode {
-                self.deactivate(gicr, intid);
+            if gicr.cpu.eoi_mode {
+                return None;
             }
+            self.deactivate(gicr, intid)
         }
 
         /// Deactivates `intid`. Any CPU interface may deactivate an SPI.
-        fn deactivate(&self, gicr: &Redistributor, intid: u32) {
+        ///
+        /// Returns the VP to wake if the SPI is still pending and so becomes
+        /// deliverable again.
+        fn deactivate(&self, gicr: &Redistributor, intid: u32) -> Option<usize> {
             if intid >= FIRST_SPECIAL_INTID {
-                return;
+                return None;
             }
             if intid < 32 {
                 gicr.deactivate(intid);
-            } else if let Some(active) = self.state.lock().active.get_mut(intid as usize / 32) {
-                tracing::debug!(intid, "gicd deactivate");
-                *active &= !(1 << (intid % 32));
+                return None;
             }
+            if intid > self.max_spi_intid {
+                return None;
+            }
+            tracing::debug!(intid, "gicd deactivate");
+            let mut state = self.state.lock();
+            let word = intid as usize / 32;
+            let mask = 1 << (intid % 32);
+            state.active[word] &= !mask;
+            (state.deliverable(word) & mask != 0).then(|| self.notify(&state, intid) as usize)
         }
 
         pub fn write_sysreg(
@@ -418,19 +497,22 @@ mod gicd {
             gicr: &mut Redistributor,
             reg: SystemReg,
             value: u64,
-            wake: impl FnMut(usize),
+            mut wake: impl FnMut(usize),
         ) -> bool {
-            match reg {
+            let woken = match reg {
                 SystemReg::ICC_EOIR0_EL1 => self.eoi(gicr, false, value as u32),
                 SystemReg::ICC_EOIR1_EL1 => self.eoi(gicr, true, value as u32),
-                SystemReg::ICC_DIR_EL1 => {
-                    // DIR only deactivates when EOI is split from deactivation.
-                    if gicr.cpu.eoi_mode {
-                        self.deactivate(gicr, value as u32);
-                    }
+                // DIR only deactivates when EOI is split from deactivation.
+                SystemReg::ICC_DIR_EL1 if gicr.cpu.eoi_mode => self.deactivate(gicr, value as u32),
+                SystemReg::ICC_DIR_EL1 => None,
+                SystemReg::ICC_SGI0R_EL1 | SystemReg::ICC_SGI1R_EL1 => {
+                    self.sgi(gicr, value, &mut wake);
+                    None
                 }
-                SystemReg::ICC_SGI0R_EL1 | SystemReg::ICC_SGI1R_EL1 => self.sgi(gicr, value, wake),
                 _ => return gicr.cpu.write(reg, value),
+            };
+            if let Some(vp) = woken {
+                wake(vp);
             }
             true
         }
@@ -594,11 +676,15 @@ mod gicd {
             assert!(address.0 & 7 == 0);
             match address {
                 r if GicdRegister::IROUTER.contains(&r.0) => {
-                    let n = (r.0 & 0x1fff) / 8;
-                    if n >= 32 {
-                        if let Some(route) = self.state.lock().route.get_mut(n as usize) {
-                            *route = value;
-                        }
+                    let n = ((r.0 & 0x1fff) / 8) as usize;
+                    // Only the affinity fields are kept: 1-of-N routing
+                    // (`Interrupt_Routing_Mode`) is RAZ/WI, as in KVM.
+                    let route = value & u64::from(MpidrEl1::AFFINITY_MASK);
+                    let target = self.route_target(route);
+                    let mut state = self.state.lock();
+                    if n >= 32 && n < state.target.len() {
+                        state.route[n] = route;
+                        state.target[n] = target;
                     }
                 }
                 _ => return false,
@@ -686,8 +772,9 @@ mod gicd {
         pub fn write(&self, address: u64, data: &[u8], mut wake: impl FnMut(usize)) -> bool {
             if self.gicd_range.contains_addr(address) {
                 self.write_gicd(address - self.gicd_range.start(), data);
-                // All SPIs target VP 0.
-                wake(0);
+                // The write may have enabled, retargeted, or deactivated a
+                // pending SPI.
+                self.notify_deliverable(&mut wake);
             } else if self.gicr_range.contains_addr(address) {
                 let vp = (address - self.gicr_range.start()) / aarch64defs::GIC_REDISTRIBUTOR_SIZE;
                 if let Some(gicr) = self.gicr.get(vp as usize) {
@@ -746,6 +833,7 @@ mod gicr {
     use inspect::Inspect;
     use parking_lot::Mutex;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
 
@@ -760,6 +848,8 @@ mod gicr {
     #[derive(Debug, Inspect)]
     pub(crate) struct SharedState {
         pub(super) pending: AtomicU32,
+        /// Set when an SPI may be deliverable to this VP; see `Distributor::spis`.
+        pub(super) spi_hint: AtomicBool,
         #[inspect(with = "|&x| u64::from(x)")]
         pub(super) mpidr: MpidrEl1,
         last: bool,
@@ -1005,6 +1095,7 @@ mod gicr {
         pub(crate) fn new(index: usize, mpidr: u64, last: bool) -> (Self, Arc<SharedState>) {
             let shared = Arc::new(SharedState {
                 pending: AtomicU32::new(0),
+                spi_hint: AtomicBool::new(false),
                 mpidr: mpidr.into(),
                 last,
                 mutable: Mutex::new(SharedMutState {
@@ -1545,14 +1636,60 @@ mod tests {
         );
         assert_eq!(woken, [1]);
 
+        // A distributor write wakes only VPs that now have a deliverable SPI:
+        // enabling pending SPI 40 wakes its target, VP 0.
+        assert_eq!(distributor.set_pending(40, true), None);
         woken.clear();
         let gicd_isenabler1 = u64::from(GicdRegister::ISENABLER.start) + 4;
         assert!(
-            distributor.write(gicd_isenabler1, &1u32.to_le_bytes(), |vp| {
+            distributor.write(gicd_isenabler1, &(1u32 << 8).to_le_bytes(), |vp| {
                 woken.push(vp)
             })
         );
         assert_eq!(woken, [0]);
+
+        // Retargeting it to VP 1 wakes VP 1.
+        woken.clear();
+        let irouter40 = u64::from(GicdRegister::IROUTER.start) + 40 * 8;
+        assert!(distributor.write(irouter40, &1u64.to_le_bytes(), |vp| woken.push(vp)));
+        assert_eq!(woken, [1]);
+    }
+
+    #[test]
+    fn spis_follow_irouter() {
+        let (distributor, mut gicrs) = distributor(2);
+        let isenabler1 = u64::from(GicdRegister::ISENABLER.start) + 4;
+        assert!(mmio_write(
+            &distributor,
+            isenabler1,
+            &(1u32 << 8).to_le_bytes()
+        ));
+
+        // Route SPI 40 to VP 1 (Aff0 = 1). The 1-of-N mode bit reads as zero.
+        let irouter40 = u64::from(GicdRegister::IROUTER.start) + 40 * 8;
+        assert!(mmio_write(
+            &distributor,
+            irouter40,
+            &(1u64 << 31 | 1).to_le_bytes()
+        ));
+        let mut route = [0u8; 8];
+        assert!(distributor.read(irouter40, &mut route));
+        assert_eq!(u64::from_le_bytes(route), 1);
+
+        assert_eq!(distributor.set_pending(40, true), Some(1));
+        let [vp0, vp1] = &mut gicrs[..] else {
+            unreachable!()
+        };
+        assert!(!irq_pending(&distributor, vp0));
+        assert_eq!(ack(&distributor, vp0, true), SPURIOUS_INTID);
+        assert!(irq_pending(&distributor, vp1));
+        assert_eq!(ack(&distributor, vp1, true), 40);
+        eoi(&distributor, vp1, 40);
+
+        // An affinity that matches no VP falls back to VP 0.
+        assert!(mmio_write(&distributor, irouter40, &0x77u64.to_le_bytes()));
+        assert_eq!(distributor.set_pending(40, true), Some(0));
+        assert_eq!(ack(&distributor, vp0, true), 40);
     }
 
     #[test]
@@ -1590,6 +1727,12 @@ mod tests {
             aarch64defs::gic::GicdTyper::from(u32::from_le_bytes(word)).it_lines_number(),
             192 / 32 - 1
         );
+        let isenabler5 = u64::from(GicdRegister::ISENABLER.start) + 5 * 4;
+        assert!(mmio_write(
+            &distributor,
+            isenabler5,
+            &(1u32 << 31).to_le_bytes()
+        ));
         assert_eq!(distributor.set_pending(191, true), Some(0));
         assert_eq!(distributor.set_pending(192, true), None);
         assert_eq!(distributor.set_pending(1000, true), None);
